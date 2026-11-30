@@ -147,12 +147,12 @@ Responsibilities:
 - paymaster address (20 bytes)
 - paymasterVerificationGasLimit (16 bytes)
 - paymasterPostOpGasLimit (16 bytes)
-- mode + allowAllBundlers byte (1 byte): `(mode << 1) | allowAllBundlers` — Servo sends `0x03`
+- mode + allowAllBundlers byte (1 byte): `(mode << 1) | allowAllBundlers` — Servo sends `0x02` (bundler allowlist enforced; only allowlisted submitter EOAs can land a signed quote)
 - flags byte (1 byte): bit 0 = constantFeePresent, bit 1 = recipientPresent, bit 2 = preFundPresent — Servo sends `0x00`
 - validUntil (6 bytes)
 - validAfter (6 bytes)
 - token (20 bytes) = USDC
-- postOpGas (16 bytes) — Pimlico penalty calculation input
+- postOpGas (16 bytes) — gas billed for postOp itself; also an input to Pimlico's unused-gas penalty recovery (`_expectedPenaltyGasCost`, inherited unchanged)
 - exchangeRate (32 bytes) = tokens per 1 ETH (1e18 wei) in token base units, with the 5% Servo surcharge already baked in
 - paymasterValidationGasLimit (16 bytes)
 - treasury (20 bytes) = the `ServoPaymaster` contract itself

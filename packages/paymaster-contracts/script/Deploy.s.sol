@@ -6,7 +6,8 @@ import {ServoPaymaster} from "../src/ServoPaymaster.sol";
 
 /// @notice Deploys ServoPaymaster (Pimlico SingletonPaymasterV7 + Servo treasury sweep) to the target chain.
 /// @dev Required env vars: DEPLOYER_PRIVATE_KEY, ENTRYPOINT_ADDRESS, QUOTE_SIGNER_ADDRESS.
-/// Optional: PAYMASTER_MANAGER_ADDRESS (defaults to deployer).
+/// Optional: PAYMASTER_MANAGER_ADDRESS (defaults to deployer), BUNDLER_ADDRESS (the bundler submitter
+/// EOA to allowlist; Servo quotes set allowAllBundlers = false, so an un-allowlisted bundler cannot land ops).
 contract DeployServoPaymaster is Script {
     function run() external {
         uint256 deployerPrivateKey = vm.envUint("DEPLOYER_PRIVATE_KEY");
@@ -20,6 +21,12 @@ contract DeployServoPaymaster is Script {
 
         vm.startBroadcast(deployerPrivateKey);
         ServoPaymaster paymaster = new ServoPaymaster(entryPointAddr, deployer, manager, signers);
+        address bundler = vm.envOr("BUNDLER_ADDRESS", address(0));
+        if (bundler != address(0)) {
+            address[] memory bundlers = new address[](1);
+            bundlers[0] = bundler;
+            paymaster.updateBundlerAllowlist(bundlers, true);
+        }
         vm.stopBroadcast();
 
         console.log("ServoPaymaster deployed");
@@ -29,5 +36,10 @@ contract DeployServoPaymaster is Script {
         console.log("  admin(owner):", deployer);
         console.log("  manager:", manager);
         console.log("  signer:", quoteSigner);
+        if (bundler == address(0)) {
+            console.log("  ACTION REQUIRED: admin/manager must call updateBundlerAllowlist([bundler], true)");
+        } else {
+            console.log("  allowlisted bundler:", bundler);
+        }
     }
 }

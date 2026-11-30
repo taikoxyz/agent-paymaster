@@ -42,11 +42,11 @@ The agent holds USDC but no ETH. The entire gas payment happens in USDC through 
 
 **1. Estimate** — The agent calls `pm_getPaymasterStubData` with a draft UserOperation. The API estimates gas via the bundler, using `eth_estimateGas` when the account is already deployed and conservative heuristics for undeployed-account paths. The API then converts the ETH cost to USDC using a composite price oracle (Chainlink primary, Coinbase + Kraken fallback), applies a surcharge (default 5%), and returns the paymaster address, token address, gas limits, and a USDC cost ceiling.
 
-**2. Build + quote** — If the sender lacks sufficient allowance, the agent signs an [EIP-2612 USDC permit](https://eips.ethereum.org/EIPS/eip-2612) and prepends it to the account `callData` in the same UserOperation. It then calls `pm_getPaymasterData` for that exact final UserOperation. The API returns `personal_sign`-signed Pimlico ERC-20 mode paymaster fields that are bound to the final `callData`; Servo keeps the outer paymaster gas caps conservative for execution safety, but signs smaller inner billing fields so token settlement tracks real `postOp` costs more closely.
+**2. Build + quote** — If the sender lacks sufficient allowance, the agent signs an [EIP-2612 USDC permit](https://eips.ethereum.org/EIPS/eip-2612) and prepends it to the account `callData` in the same UserOperation. It then calls `pm_getPaymasterData` for that exact final UserOperation. Before signing, Servo caps gas limits and `maxFeePerGas`, and verifies on-chain that the sender holds `maxTokenCost` USDC and has (or grants in the same op) the allowance. Signed quotes only validate when submitted by an allowlisted bundler; stub data is never valid on-chain. The API returns `personal_sign`-signed Pimlico ERC-20 mode paymaster fields that are bound to the final `callData`; Servo keeps the outer paymaster gas caps conservative for execution safety, but signs smaller inner billing fields so token settlement tracks real `postOp` costs more closely.
 
 **3. Submission** — The agent signs the final UserOperation and submits it via `eth_sendUserOperation`. The bundler validates it, stores it in the mempool, and a background submitter loop simulates and forwards it to `handleOps` on-chain. Finalized operation metadata, including emitted receipt logs, is persisted so `eth_getUserOperationByHash` / `eth_getUserOperationReceipt` survive restarts, and exact-hash retries are requeued after failed attempts. The bundler pays ETH gas upfront and emits estimate-vs-actual gas drift events when operations finalize.
 
-**4. On-chain settlement** — The EntryPoint calls the paymaster contract, which verifies the quote signature during validation. The account callData runs first, so a batched permit can create allowance for a fresh counterfactual account during the same UserOperation. After the agent's transaction executes, `postOp` pulls the actual gas cost in USDC from the sender and leaves the remainder in the account. Servo explicitly disables Pimlico's extra unused-gas penalty overlay, so users only bear EntryPoint's native unused-gas penalty.
+**4. On-chain settlement** — The EntryPoint calls the paymaster contract, which verifies the quote signature during validation. The account callData runs first, so a batched permit can create allowance for a fresh counterfactual account during the same UserOperation. After the agent's transaction executes, `postOp` pulls the actual gas cost in USDC from the sender and leaves the remainder in the account. EntryPoint charges its 10% unused-execution-gas penalty to the paymaster deposit, and Servo recovers it in USDC through Pimlico's penalty hook, so keep `callGasLimit` close to what the call needs.
 
 > **Why does the paymaster hold ETH?** The EntryPoint requires paymasters to maintain an ETH deposit to reimburse bundlers for gas. The paymaster converts between USDC (what agents pay) and ETH (what the network charges).
 
@@ -87,6 +87,10 @@ Optional bundler tuning:
 - `BUNDLER_BUNDLE_POLL_INTERVAL_MS` defaults to `5000`.
 - `BUNDLER_TX_TIMEOUT_MS` defaults to `180000`.
 - `BUNDLER_MAX_FINALIZED_OPERATIONS` defaults to `10000` and bounds retained finalized UserOp records.
+- `BUNDLER_ALLOWED_PAYMASTERS` (or `PAYMASTER_ADDRESS`) is required with a submitter key; ops for any other paymaster, or unsponsored ops, are rejected. The submitter EOA must be on `ServoPaymaster`'s bundler allowlist.
+- `BUNDLER_MIN_PRIORITY_FEE_PER_GAS` and `BUNDLER_MAX_*_GAS_LIMIT` / `BUNDLER_MAX_PRE_VERIFICATION_GAS` set admission fee floors and gas caps.
+
+API hardening knobs: `PAYMASTER_MAX_FEE_PER_GAS_WEI` (default 1 gwei), `PAYMASTER_MAX_FEE_GUIDANCE_MULTIPLIER` (default 10), `PAYMASTER_MAX_*_GAS_LIMIT`, `TRUSTED_PROXY_HOPS` (default 1), `TRUST_CF_CONNECTING_IP` (default false) and `RPC_MAX_BODY_BYTES` (default 128 KiB).
 
 ## API
 
@@ -128,7 +132,7 @@ pnpm --filter @agent-paymaster/paymaster-contracts deploy:factory:taiko-hoodi
 
 Key contracts in `packages/paymaster-contracts/src`:
 
-- `ServoPaymaster.sol` — wrapper that inherits Pimlico's audited `SingletonPaymasterV7` directly from the upstream `pimlicolabs/singleton-paymaster` submodule, adds an admin-gated `withdrawToken` sweep for the pooled USDC treasury, and disables Pimlico's extra unused-gas penalty overlay. Servo signs ERC-20 mode quotes off-chain with a `personal_sign`-compatible Pimlico hash; the 5% surcharge is baked into the signed `exchangeRate`. Deployed on Taiko Alethia at `0x15a5451FeDc348312F1B59F7D930D494B7A73393`.
+- `ServoPaymaster.sol` — wrapper that inherits Pimlico's audited `SingletonPaymasterV7` directly from the upstream `pimlicolabs/singleton-paymaster` submodule, and adds an admin-gated `withdrawToken` sweep for the pooled USDC treasury; Pimlico's unused-gas penalty recovery is inherited unchanged. Servo signs ERC-20 mode quotes off-chain with a `personal_sign`-compatible Pimlico hash; the 5% surcharge is baked into the signed `exchangeRate`. Deployed on Taiko Alethia at `0x15a5451FeDc348312F1B59F7D930D494B7A73393`.
 - `Permit4337Account.sol` — minimal ERC-4337 account with ERC-1271 permit support (smoke-test helper).
 - `ServoAccount.sol` — canonical Servo single-owner ERC-4337 account with `execute`, `executeBatch`, ERC-1271 validation, and ERC-721 safe-receive support via OpenZeppelin `ERC721Holder`.
 - `ServoAccountFactory.sol` — deterministic CREATE2 factory for ServoAccount deployment and address derivation. Deployed on Taiko Alethia at `0x27A8169f8C837D66497b4FD1002ef178F88cc1D6`.

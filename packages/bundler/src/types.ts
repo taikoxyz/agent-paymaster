@@ -70,3 +70,8 @@ export interface CallGasEstimator {
 export interface AdmissionSimulator {
   simulateValidation(userOperation: UserOperation, entryPoint: HexString): Promise<void>;
 }
+
+export interface BaseFeeReader {
+  /** Base fee of the latest block, used as the admission floor for maxFeePerGas. */
+  getBaseFeePerGas(): Promise<bigint>;
+}

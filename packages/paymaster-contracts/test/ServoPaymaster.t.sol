@@ -111,6 +111,28 @@ contract ServoPaymasterTest is Test {
         );
     }
 
+    function _executionGasLimit() internal pure returns (uint256) {
+        return CALL_GAS_LIMIT + PAYMASTER_POSTOP_GAS;
+    }
+
+    function _preOpGasApproximation() internal pure returns (uint256) {
+        return PRE_VERIFICATION_GAS + VERIFICATION_GAS_LIMIT + PAYMASTER_VALIDATION_GAS_LIMIT;
+    }
+
+    /// @dev Re-signs paymasterAndData after the caller mutated signed UserOp fields.
+    function _resign(PackedUserOperation memory userOp) internal view returns (PackedUserOperation memory) {
+        bytes memory pmd = userOp.paymasterAndData;
+        bytes memory unsigned = new bytes(pmd.length - 65);
+        for (uint256 i = 0; i < unsigned.length; i++) {
+            unsigned[i] = pmd[i];
+        }
+        userOp.paymasterAndData = unsigned;
+        bytes32 ethSigned = MessageHashUtils.toEthSignedMessageHash(paymaster.getHash(1, userOp));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerKey, ethSigned);
+        userOp.paymasterAndData = abi.encodePacked(unsigned, r, s, v);
+        return userOp;
+    }
+
     /// @dev Builds a full UserOp with signed paymasterAndData (ERC-20 mode, no prefund).
     function _buildSignedUserOp(bytes memory _callData, uint48 _validUntil, uint48 _validAfter)
         internal
@@ -188,14 +210,54 @@ contract ServoPaymasterTest is Test {
         uint256 paymasterBalance = usdc.balanceOf(address(paymaster));
         assertGt(paymasterBalance, 0, "treasury should have received USDC");
 
-        uint256 expectedCharge = paymaster.getCostInToken(actualGasCost, POST_OP_GAS, actualFeePerGas, EXCHANGE_RATE);
-        assertEq(paymasterBalance, expectedCharge, "Servo should bill only actual gas plus billed postOp gas");
+        uint256 penalty = paymaster._expectedPenaltyGasCost(
+            actualGasCost, actualFeePerGas, POST_OP_GAS, _preOpGasApproximation(), _executionGasLimit()
+        );
+        assertGt(penalty, 0, "unused execution gas should carry EntryPoint's penalty");
+
+        uint256 expectedCharge =
+            paymaster.getCostInToken(actualGasCost + penalty, POST_OP_GAS, actualFeePerGas, EXCHANGE_RATE);
+        assertEq(paymasterBalance, expectedCharge, "Servo should bill actual gas, postOp gas and the unused-gas penalty");
     }
 
-    function test_expectedPenaltyGasCostIsZero() public view {
-        uint256 penalty = paymaster._expectedPenaltyGasCost(300_000, 2 gwei, POST_OP_GAS, 500_000, 200_000);
+    function test_expectedPenaltyGasCostMatchesEntryPointUnusedGasPenalty() public view {
+        // 150k gas spent before postOp + 40k billed postOp gas stays below the 330k pre-op approximation,
+        // so the whole 170k execution limit counts as unused and EntryPoint charges 10% of it.
+        uint256 penalty = paymaster._expectedPenaltyGasCost(
+            0.0003 ether, 2 gwei, POST_OP_GAS, _preOpGasApproximation(), _executionGasLimit()
+        );
 
-        assertEq(penalty, 0, "Servo should not add Pimlico's extra penalty overlay");
+        assertEq(penalty, (_executionGasLimit() * 10 / 100) * 2 gwei);
+    }
+
+    function test_expectedPenaltyGasCostShrinksAsExecutionGasIsUsed() public view {
+        uint256 executionGasUsed = 100_000;
+        uint256 actualGasCost = (_preOpGasApproximation() + executionGasUsed - POST_OP_GAS) * 2 gwei;
+
+        uint256 penalty = paymaster._expectedPenaltyGasCost(
+            actualGasCost, 2 gwei, POST_OP_GAS, _preOpGasApproximation(), _executionGasLimit()
+        );
+
+        assertEq(penalty, ((_executionGasLimit() - executionGasUsed) * 10 / 100) * 2 gwei);
+    }
+
+    function test_postOpChargesPenaltyForOversizedCallGasLimit() public {
+        uint48 validUntil = uint48(block.timestamp + 120);
+        PackedUserOperation memory userOp = _buildSignedUserOp(hex"1234", validUntil, uint48(block.timestamp));
+        // Inflate callGasLimit far above what the call needs and re-sign.
+        userOp.accountGasLimits = _packAccountGasLimits(VERIFICATION_GAS_LIMIT, 10_000_000);
+        userOp = _resign(userOp);
+
+        vm.prank(address(entryPoint));
+        (bytes memory context,) = paymaster.validatePaymasterUserOp(userOp, USER_OP_HASH, 0.05 ether);
+
+        uint256 actualGasCost = 0.0003 ether;
+        vm.prank(address(entryPoint));
+        paymaster.postOp(PostOpMode.opSucceeded, context, actualGasCost, MAX_FEE);
+
+        uint256 noPenaltyCharge = paymaster.getCostInToken(actualGasCost, POST_OP_GAS, MAX_FEE, EXCHANGE_RATE);
+        // ~1M gas of penalty at 2 gwei is ~0.002 ETH = ~4 USDC, far above the ~0.68 USDC actual cost.
+        assertGt(usdc.balanceOf(address(paymaster)), noPenaltyCharge * 5, "penalty must be recovered in USDC");
     }
 
     function test_rejectsErc20ModeWithInvalidSigner() public {

@@ -32,6 +32,8 @@ export interface UserOperationExecution {
   actualGasCost: bigint;
   actualGasUsed: bigint;
   revertReason: string | null;
+  /** EntryPoint emitted PostOpRevertReason: the paymaster could not collect payment in postOp. */
+  postOpReverted: boolean;
 }
 
 interface ReceiptLog {
@@ -44,6 +46,7 @@ export const ENTRY_POINT_ABI = parseAbi([
   "function handleOps((address sender,uint256 nonce,bytes initCode,bytes callData,bytes32 accountGasLimits,uint256 preVerificationGas,bytes32 gasFees,bytes paymasterAndData,bytes signature)[] ops, address payable beneficiary)",
   "event UserOperationEvent(bytes32 indexed userOpHash,address indexed sender,address indexed paymaster,uint256 nonce,bool success,uint256 actualGasCost,uint256 actualGasUsed)",
   "event UserOperationRevertReason(bytes32 indexed userOpHash,address indexed sender,uint256 nonce,bytes revertReason)",
+  "event PostOpRevertReason(bytes32 indexed userOpHash,address indexed sender,uint256 nonce,bytes revertReason)",
   "error FailedOp(uint256 opIndex, string reason)",
   "error FailedOpWithRevert(uint256 opIndex, string reason, bytes inner)",
   "error PostOpReverted(bytes returnData)",
@@ -280,6 +283,7 @@ export const collectUserOperationExecutions = (
 ): Map<string, UserOperationExecution> => {
   const executions = new Map<string, UserOperationExecution>();
   const revertReasons = new Map<string, string>();
+  const postOpReverted = new Set<string>();
   const normalizedEntryPoint = entryPoint.toLowerCase();
 
   for (const log of logs) {
@@ -306,6 +310,11 @@ export const collectUserOperationExecutions = (
         continue;
       }
 
+      if (decoded.eventName === "PostOpRevertReason") {
+        postOpReverted.add(decoded.args.userOpHash);
+        continue;
+      }
+
       if (decoded.eventName !== "UserOperationEvent") {
         continue;
       }
@@ -316,9 +325,17 @@ export const collectUserOperationExecutions = (
         actualGasCost: decoded.args.actualGasCost,
         actualGasUsed: decoded.args.actualGasUsed,
         revertReason: null,
+        postOpReverted: false,
       });
     } catch {
       continue;
+    }
+  }
+
+  for (const userOpHash of postOpReverted) {
+    const execution = executions.get(userOpHash);
+    if (execution) {
+      execution.postOpReverted = true;
     }
   }
 

@@ -1,4 +1,12 @@
-import { createPublicClient, createWalletClient, http, isAddress, toHex, type Chain } from "viem";
+import {
+  createPublicClient,
+  createWalletClient,
+  http,
+  isAddress,
+  parseAbi,
+  toHex,
+  type Chain,
+} from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
 import { hexToBigInt, logEvent, type HexString } from "@agent-paymaster/shared";
@@ -29,6 +37,8 @@ export interface SubmissionClient {
   getTransactionReceipt(hash: HexString): Promise<SubmissionReceipt | null>;
   getTransaction(hash: HexString): Promise<{ hash: HexString } | null>;
   getBalance(address: HexString): Promise<bigint>;
+  /** Reads ServoPaymaster.isBundlerAllowed(bundler). Optional so test doubles can omit it. */
+  isBundlerAllowed?(paymaster: HexString, bundler: HexString): Promise<boolean>;
 }
 
 export interface SubmissionReceipt {
@@ -49,6 +59,8 @@ interface BundlerSubmitterConfig {
   maxInflightTransactions?: number;
   txTimeoutMs?: number;
   beneficiaryAddress?: HexString;
+  /** Paymasters whose on-chain bundler allowlist must include the submitter. */
+  allowlistPaymasters?: HexString[];
   client?: SubmissionClient;
 }
 
@@ -71,7 +83,12 @@ export interface BundlerSubmitterHealth {
   confirmedTransactions?: number;
 }
 
+/** Finalization reasons that mean the sender made Servo pay for an op it did not pay for. */
+export const BUNDLE_SUBMISSION_REVERTED_REASON = "bundle_submission_reverted";
+export const POST_OP_REVERTED_REASON = "postop_reverted";
+
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
+const ALLOWLIST_CHECK_INTERVAL_MS = 60_000;
 const DEFAULT_MAX_OPERATIONS_PER_BUNDLE = 1;
 const DEFAULT_MAX_INFLIGHT_TRANSACTIONS = 1;
 const DEFAULT_TX_TIMEOUT_MS = 180_000;
@@ -116,6 +133,10 @@ export const computeSimulationGasLimit = (userOperations: UserOperation[]): bigi
 
   return (totalGas * SIMULATION_GAS_MULTIPLIER_NUM) / SIMULATION_GAS_MULTIPLIER_DEN;
 };
+
+const BUNDLER_ALLOWLIST_ABI = parseAbi([
+  "function isBundlerAllowed(address bundler) view returns (bool)",
+]);
 
 const isNotFoundError = (error: unknown): boolean => {
   if (!(error instanceof Error)) {
@@ -234,6 +255,15 @@ class ViemSubmissionClient implements SubmissionClient {
   async getBalance(address: HexString): Promise<bigint> {
     return this.publicClient.getBalance({ address });
   }
+
+  async isBundlerAllowed(paymaster: HexString, bundler: HexString): Promise<boolean> {
+    return this.publicClient.readContract({
+      address: paymaster,
+      abi: BUNDLER_ALLOWLIST_ABI,
+      functionName: "isBundlerAllowed",
+      args: [bundler],
+    });
+  }
 }
 
 export class BundlerSubmitter {
@@ -245,7 +275,10 @@ export class BundlerSubmitter {
   private readonly maxOperationsPerBundle: number;
   private readonly maxInflightTransactions: number;
   private readonly txTimeoutMs: number;
+  private readonly allowlistPaymasters: HexString[];
   private readonly processStartedAt = Date.now();
+  private allowlistCheckedAt: number | null = null;
+  private allowlistError: string | null = null;
 
   private running = false;
   private timer: NodeJS.Timeout | null = null;
@@ -285,6 +318,7 @@ export class BundlerSubmitter {
     this.maxInflightTransactions =
       config.maxInflightTransactions ?? DEFAULT_MAX_INFLIGHT_TRANSACTIONS;
     this.txTimeoutMs = config.txTimeoutMs ?? DEFAULT_TX_TIMEOUT_MS;
+    this.allowlistPaymasters = config.allowlistPaymasters ?? [];
   }
 
   start(): void {
@@ -313,7 +347,8 @@ export class BundlerSubmitter {
 
   getHealth(): BundlerSubmitterHealth {
     const inflight = uniqueTransactionCount(this.service.getSubmittingUserOperations());
-    const healthError = this.recoveryError ?? this.lastError ?? this.balanceError;
+    const healthError =
+      this.allowlistError ?? this.recoveryError ?? this.lastError ?? this.balanceError;
 
     return {
       enabled: true,
@@ -365,7 +400,14 @@ export class BundlerSubmitter {
 
   private async runTick(): Promise<void> {
     await this.refreshBalance();
+    await this.checkBundlerAllowlist();
     await this.recoverSubmittedTransactions();
+
+    // Without an allowlist entry every handleOps fails validation (BundlerNotAllowed); keep ops
+    // pending instead of burning them as failures until an operator fixes the allowlist.
+    if (this.allowlistError !== null) {
+      return;
+    }
 
     if (
       uniqueTransactionCount(this.service.getSubmittingUserOperations()) >=
@@ -390,6 +432,50 @@ export class BundlerSubmitter {
       this.balanceError = extractBundlerErrorReason(error);
       logEvent("warn", "bundler.submitter_balance_check_failed", {
         error: this.balanceError,
+      });
+    }
+  }
+
+  /**
+   * Servo quotes only validate when tx.origin is on the paymaster's bundler allowlist. Surface a
+   * missing allowlist entry in health instead of failing every bundle silently.
+   */
+  private async checkBundlerAllowlist(): Promise<void> {
+    const client = this.client;
+    if (this.allowlistPaymasters.length === 0 || client.isBundlerAllowed === undefined) {
+      return;
+    }
+
+    const now = Date.now();
+    if (
+      this.allowlistCheckedAt !== null &&
+      now - this.allowlistCheckedAt < ALLOWLIST_CHECK_INTERVAL_MS
+    ) {
+      return;
+    }
+    this.allowlistCheckedAt = now;
+
+    try {
+      const missing: HexString[] = [];
+      for (const paymaster of this.allowlistPaymasters) {
+        if (!(await client.isBundlerAllowed(paymaster, this.submitterAddress))) {
+          missing.push(paymaster);
+        }
+      }
+
+      this.allowlistError =
+        missing.length === 0
+          ? null
+          : `submitter ${this.submitterAddress} is not on the bundler allowlist of ${missing.join(", ")}`;
+      if (this.allowlistError !== null) {
+        logEvent("error", "bundler.submitter_not_allowlisted", {
+          submitterAddress: this.submitterAddress,
+          paymasters: missing,
+        });
+      }
+    } catch (error) {
+      logEvent("warn", "bundler.allowlist_check_failed", {
+        error: extractBundlerErrorReason(error),
       });
     }
   }
@@ -623,7 +709,7 @@ export class BundlerSubmitter {
           gasCost: "0x0",
           effectiveGasPrice,
           success: false,
-          reason: "bundle_submission_reverted",
+          reason: BUNDLE_SUBMISSION_REVERTED_REASON,
           logs: receipt.logs,
         });
       }
@@ -663,7 +749,11 @@ export class BundlerSubmitter {
         gasCost: toHex(execution.actualGasCost),
         effectiveGasPrice,
         success: execution.success,
-        reason: execution.success ? undefined : (execution.revertReason ?? "execution_reverted"),
+        reason: execution.success
+          ? undefined
+          : execution.postOpReverted
+            ? POST_OP_REVERTED_REASON
+            : (execution.revertReason ?? "execution_reverted"),
         logs: receipt.logs,
       });
     }

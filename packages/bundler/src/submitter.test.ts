@@ -647,7 +647,7 @@ describe("BundlerSubmitter", () => {
       initCode: `0x${"aa".repeat(40)}` as HexString,
       callGasLimit: "0xd6d8", // 55_000
       verificationGasLimit: "0x7a120", // 500_000
-      preVerificationGas: "0x5208", // 21_000
+      preVerificationGas: "0x5dc0", // 24_000 (covers the per-calldata-byte minimum)
       paymasterVerificationGasLimit: "0x30d40", // 200_000
       paymasterPostOpGasLimit: "0x13880", // 80_000
     });
@@ -665,9 +665,9 @@ describe("BundlerSubmitter", () => {
     expect(client.simulatedBatches).toHaveLength(1);
     const simulationGas = client.simulatedBatches[0].gas;
     expect(simulationGas).toBeDefined();
-    // Sum = 55_000 + 500_000 + 21_000 + 200_000 + 80_000 = 856_000
-    // 856_000 * 1.5 = 1_284_000
-    expect(simulationGas).toBe(1_284_000n);
+    // Sum = 55_000 + 500_000 + 24_000 + 200_000 + 80_000 = 859_000
+    // 859_000 * 1.5 = 1_288_500
+    expect(simulationGas).toBe(1_288_500n);
     expect(simulationGas).toBeGreaterThan(500_000n);
   });
 
@@ -683,7 +683,7 @@ describe("BundlerSubmitter", () => {
       initCode: "0x",
       callGasLimit: "0xd6d8", // 55_000
       verificationGasLimit: "0x186a0", // 100_000
-      preVerificationGas: "0x5208", // 21_000
+      preVerificationGas: "0x5dc0", // 24_000 (covers the per-calldata-byte minimum)
     });
     await service.sendUserOperation(warmOp, ENTRY_POINT_V07);
 
@@ -699,9 +699,9 @@ describe("BundlerSubmitter", () => {
     expect(client.simulatedBatches).toHaveLength(1);
     const simulationGas = client.simulatedBatches[0].gas;
     expect(simulationGas).toBeDefined();
-    // Sum = 55_000 + 100_000 + 21_000 + 200_000 (default) + 80_000 (default) = 456_000
-    // 456_000 * 1.5 = 684_000
-    expect(simulationGas).toBe(684_000n);
+    // Sum = 55_000 + 100_000 + 24_000 + 200_000 (default) + 80_000 (default) = 459_000
+    // 459_000 * 1.5 = 688_500
+    expect(simulationGas).toBe(688_500n);
     // Still higher than the old hardcoded 500k limit
     expect(simulationGas).toBeGreaterThan(500_000n);
   });

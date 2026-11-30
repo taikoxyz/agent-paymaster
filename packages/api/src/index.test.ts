@@ -23,6 +23,10 @@ const SAMPLE_USER_OPERATION = {
   signature: "0x99",
 };
 
+const FUNDED_SENDER = {
+  getTokenState: async () => ({ balance: 10n ** 18n, allowance: 10n ** 18n }),
+};
+
 class FakeBundlerClient implements BundlerClient {
   readonly rpcCalls: JsonRpcRequest[] = [];
   healthChecks = 0;
@@ -200,6 +204,8 @@ const createTestApp = (
         quoteSignerPrivateKey: TEST_QUOTE_SIGNER_PRIVATE_KEY,
         paymasterAddress: TEST_PAYMASTER_ADDRESS,
         accountFactoryAddress: TEST_FACTORY_ADDRESS,
+        gasPriceOracle: { getGasPriceGuidance: async () => null },
+        tokenStateReader: FUNDED_SENDER,
         tokenAddresses: {
           taikoMainnet: TEST_TOKEN_ADDRESS,
           taikoHoodi: TEST_TOKEN_ADDRESS,
@@ -581,8 +587,8 @@ describe("api gateway", () => {
     const paymasterData: string = payload.result.paymasterData;
     expect(paymasterData.length).toBe(2 + (118 + 65) * 2);
 
-    // First byte of paymasterData = mode byte = (1 << 1) | 1 = 0x03 (ERC20 + allowAllBundlers).
-    expect(paymasterData.slice(2, 4)).toBe("03");
+    // First byte of paymasterData = mode byte = (1 << 1) | 0 = 0x02 (ERC20, bundler allowlist enforced).
+    expect(paymasterData.slice(2, 4)).toBe("02");
   });
 
   it("pm_getPaymasterData signs lower billed inner gas than the outer execution caps", async () => {

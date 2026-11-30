@@ -1,6 +1,10 @@
+/** Escapes a Prometheus text-format label value (backslash, double quote, line feed). */
+export const escapePrometheusLabelValue = (value: string): string =>
+  value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("\n", "\\n");
+
 const formatLabels = (labels: Record<string, string>): string => {
   const entries = Object.entries(labels)
-    .map(([key, value]) => `${key}="${value.replaceAll('"', '\\"')}"`)
+    .map(([key, value]) => `${key}="${escapePrometheusLabelValue(value)}"`)
     .join(",");
 
   return `{${entries}}`;
@@ -99,12 +103,12 @@ export class MetricsRegistry {
     );
   }
 
-  recordSenderChurn(ip: string, distinctSenders: number): void {
-    this.observeSummary(
-      "api_sender_churn_per_ip",
-      { ip: ip.length > 39 ? ip.slice(0, 39) : ip },
-      distinctSenders,
-    );
+  /**
+   * Observes how many distinct senders one client used in the current window. Deliberately
+   * unlabelled: a per-IP label lets callers mint unbounded series by rotating addresses.
+   */
+  recordSenderChurn(distinctSenders: number): void {
+    this.observeSummary("api_sender_churn_per_ip", {}, distinctSenders);
   }
 
   recordExpensiveMethodRequest(method: string): void {
@@ -161,8 +165,9 @@ export class MetricsRegistry {
       for (const [nameKey, record] of this.summaries.entries()) {
         const [name] = nameKey.split("|", 2);
         if (name === metric.name) {
-          lines.push(`${name}_count${formatLabels(record.labels)} ${record.count}`);
-          lines.push(`${name}_sum${formatLabels(record.labels)} ${record.sum.toFixed(3)}`);
+          const labels = Object.keys(record.labels).length === 0 ? "" : formatLabels(record.labels);
+          lines.push(`${name}_count${labels} ${record.count}`);
+          lines.push(`${name}_sum${labels} ${record.sum.toFixed(3)}`);
         }
       }
     }

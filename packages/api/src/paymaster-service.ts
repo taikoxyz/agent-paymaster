@@ -8,17 +8,22 @@ import {
   encodeServoErc20PaymasterConfig,
   packPaymasterAndData,
   RPC_INVALID_PARAMS,
+  RPC_RESOURCE_UNAVAILABLE,
+  SERVO_GAS_LIMIT_DEFAULTS,
+  type ServoGasLimitCaps,
   UINT48_MAX,
   WEI_PER_ETH,
   type JsonRpcRequest,
   isJsonRpcFailure,
   isObject,
+  logEvent,
 } from "@agent-paymaster/shared";
 import { concatHex } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 import type { BundlerClient } from "./bundler-client.js";
 import {
+  callDataGrantsTokenAllowance,
   CHAIN_CONFIGS,
   type ChainConfig,
   formatUsdcMicros,
@@ -31,6 +36,7 @@ import {
   toBoundedNumber,
 } from "./paymaster-parsing.js";
 import type { PriceProvider } from "./price-provider.js";
+import type { TokenStateReader } from "./token-state.js";
 
 const QUOTE_ID_LENGTH = 24;
 const BPS_SCALE = 10_000n;
@@ -139,25 +145,50 @@ interface PaymasterServiceConfig {
   tokenAddresses: Partial<Record<ChainName, string>>;
   priceProvider: PriceProvider;
   gasPriceOracle?: GasPriceOracle;
+  /** Hard ceiling on the signed maxFeePerGas, applied even when gas guidance is unavailable. */
+  maxFeePerGasWei: bigint;
+  /** When guidance is available, maxFeePerGas may be at most suggestedMaxFeePerGas × this multiplier. */
+  maxFeeGuidanceMultiplier: bigint;
+  gasLimitCaps: ServoGasLimitCaps;
+  /** Checks sender balance/allowance before signing a final quote. Required by createApp. */
+  tokenStateReader?: TokenStateReader;
 }
 
 export type PaymasterServiceConfigInput = Omit<
   Partial<PaymasterServiceConfig>,
-  "tokenAddresses" | "priceProvider" | "supportedEntryPoints" | "accountFactoryAddress"
+  | "tokenAddresses"
+  | "priceProvider"
+  | "supportedEntryPoints"
+  | "accountFactoryAddress"
+  | "gasLimitCaps"
 > & {
   supportedEntryPoints?: string[];
   accountFactoryAddress?: string;
   tokenAddresses?: Partial<Record<ChainName, string>>;
   priceProvider?: PriceProvider;
   gasPriceOracle?: GasPriceOracle;
+  gasLimitCaps?: Partial<ServoGasLimitCaps>;
+  tokenStateReader?: TokenStateReader;
 };
+
+type QuoteMode = "final" | "stub";
 
 const OPERATIONAL_DEFAULTS = {
   quoteTtlSeconds: 90,
   surchargeBps: 500,
   defaultPaymasterVerificationGasLimit: 150_000n,
   defaultPaymasterPostOpGasLimit: 80_000n,
+  maxFeePerGasWei: 1_000_000_000n, // 1 gwei; Taiko base fee is typically ~0.01 gwei
+  maxFeeGuidanceMultiplier: 10n,
 } as const;
+
+const GAS_LIMIT_FIELDS = [
+  ["callGasLimit", "maxCallGasLimit"],
+  ["verificationGasLimit", "maxVerificationGasLimit"],
+  ["preVerificationGas", "maxPreVerificationGas"],
+  ["paymasterVerificationGasLimit", "maxPaymasterVerificationGasLimit"],
+  ["paymasterPostOpGasLimit", "maxPaymasterPostOpGasLimit"],
+] as const;
 
 const assertSupportedEntryPoint = (entryPoint: string, supportedEntryPoints: string[]): void => {
   if (supportedEntryPoints.includes(entryPoint)) {
@@ -176,6 +207,11 @@ export class PaymasterService {
   private readonly config: PaymasterServiceConfig;
   private readonly nowMs: () => number;
   private readonly quoteSigner: ReturnType<typeof privateKeyToAccount>;
+  /**
+   * Throwaway key for pm_getPaymasterStubData. Stub data must be structurally valid for gas estimation
+   * but must never pass on-chain validation, so it is signed by a key that is not a paymaster signer.
+   */
+  private readonly stubSigner = privateKeyToAccount(generatePrivateKey());
 
   constructor(
     bundlerClient: BundlerClient,
@@ -233,9 +269,23 @@ export class PaymasterService {
       tokenAddresses: normalizedTokenAddresses,
       priceProvider: config.priceProvider,
       gasPriceOracle: config.gasPriceOracle,
+      maxFeePerGasWei: config.maxFeePerGasWei ?? OPERATIONAL_DEFAULTS.maxFeePerGasWei,
+      maxFeeGuidanceMultiplier:
+        config.maxFeeGuidanceMultiplier !== undefined && config.maxFeeGuidanceMultiplier > 0n
+          ? config.maxFeeGuidanceMultiplier
+          : OPERATIONAL_DEFAULTS.maxFeeGuidanceMultiplier,
+      gasLimitCaps: { ...SERVO_GAS_LIMIT_DEFAULTS, ...config.gasLimitCaps },
+      tokenStateReader: config.tokenStateReader,
     };
 
     this.quoteSigner = privateKeyToAccount(this.config.quoteSignerPrivateKey);
+
+    if (this.config.tokenStateReader === undefined) {
+      logEvent("warn", "paymaster.sender_solvency_check_disabled", {
+        reason:
+          "no tokenStateReader configured; final quotes are signed without balance/allowance checks",
+      });
+    }
   }
 
   private getSupportedChains(): ChainConfig[] {
@@ -268,9 +318,7 @@ export class PaymasterService {
   async getCapabilities(): Promise<PaymasterCapabilities> {
     const supportedChains = this.getSupportedChains();
 
-    const gasPriceGuidance = this.config.gasPriceOracle
-      ? await this.config.gasPriceOracle.getGasPriceGuidance().catch(() => null)
-      : null;
+    const gasPriceGuidance = await this.fetchGasPriceGuidance();
 
     return {
       supportedChains,
@@ -305,7 +353,126 @@ export class PaymasterService {
     return normalizedEntryPoint;
   }
 
-  async quote(input: unknown): Promise<PaymasterQuote> {
+  private async fetchGasPriceGuidance(): Promise<GasPriceGuidance | null> {
+    return this.config.gasPriceOracle
+      ? await this.config.gasPriceOracle.getGasPriceGuidance().catch(() => null)
+      : null;
+  }
+
+  private assertGasLimitsWithinCaps(gas: ReturnType<typeof parseGasEstimate>): void {
+    for (const [field, capKey] of GAS_LIMIT_FIELDS) {
+      const limit = this.config.gasLimitCaps[capKey];
+      if (gas[field] > limit) {
+        throw new PaymasterRpcError(
+          RPC_INVALID_PARAMS,
+          `${field} exceeds Servo's sponsorship cap`,
+          {
+            reason: "gas_limit_exceeded",
+            field,
+            requested: bigIntToHex(gas[field]),
+            limit: bigIntToHex(limit),
+          },
+        );
+      }
+    }
+  }
+
+  private assertGasFeesWithinCaps(
+    maxFeePerGas: bigint,
+    maxPriorityFeePerGas: bigint,
+    guidance: GasPriceGuidance | null,
+  ): void {
+    if (maxPriorityFeePerGas > maxFeePerGas) {
+      throw new PaymasterRpcError(
+        RPC_INVALID_PARAMS,
+        "maxPriorityFeePerGas must not exceed maxFeePerGas",
+        { reason: "gas_fee_invalid" },
+      );
+    }
+
+    const suggested = guidance === null ? 0n : BigInt(guidance.suggestedMaxFeePerGas);
+    // A zero/missing suggestion would cap every fee at 0; fall back to the hard ceiling instead.
+    const guidanceCap = suggested > 0n ? suggested * this.config.maxFeeGuidanceMultiplier : null;
+    const cap =
+      guidanceCap !== null && guidanceCap < this.config.maxFeePerGasWei
+        ? guidanceCap
+        : this.config.maxFeePerGasWei;
+
+    if (maxFeePerGas > cap) {
+      throw new PaymasterRpcError(
+        RPC_INVALID_PARAMS,
+        "maxFeePerGas exceeds Servo's sponsorship cap",
+        {
+          reason: "max_fee_per_gas_too_high",
+          requested: bigIntToHex(maxFeePerGas),
+          limit: bigIntToHex(cap),
+          ...(guidance !== null ? { gasPriceGuidance: guidance } : {}),
+        },
+      );
+    }
+  }
+
+  /**
+   * Refuses to sign a final quote unless the sender can pay `maxTokenCostMicros` in postOp: it must
+   * hold the tokens, and either already have the allowance or grant it inside this same UserOp.
+   * Without this, a sender with no USDC makes postOp revert and the paymaster deposit pays for the op.
+   */
+  private async assertSenderCanPay(
+    tokenAddress: string,
+    sender: string,
+    callData: `0x${string}`,
+    maxTokenCostMicros: bigint,
+  ): Promise<void> {
+    const reader = this.config.tokenStateReader;
+    if (reader === undefined) {
+      return;
+    }
+
+    let state: Awaited<ReturnType<TokenStateReader["getTokenState"]>>;
+    try {
+      state = await reader.getTokenState(tokenAddress, sender, this.config.paymasterAddress);
+    } catch (error) {
+      throw new PaymasterRpcError(
+        RPC_RESOURCE_UNAVAILABLE,
+        "Unable to verify sender token balance",
+        {
+          reason: "token_state_unavailable",
+          detail: error instanceof Error ? error.message : undefined,
+        },
+      );
+    }
+
+    if (state.balance < maxTokenCostMicros) {
+      throw new PaymasterRpcError(RPC_INVALID_PARAMS, "Sender USDC balance is below maxTokenCost", {
+        reason: "insufficient_token_balance",
+        balance: state.balance.toString(),
+        maxTokenCostMicros: maxTokenCostMicros.toString(),
+      });
+    }
+
+    if (
+      state.allowance < maxTokenCostMicros &&
+      !callDataGrantsTokenAllowance(callData, {
+        token: tokenAddress,
+        owner: sender,
+        spender: this.config.paymasterAddress,
+        minValue: maxTokenCostMicros,
+      })
+    ) {
+      throw new PaymasterRpcError(
+        RPC_INVALID_PARAMS,
+        "Sender USDC allowance to the paymaster is below maxTokenCost and the UserOperation does not grant it",
+        {
+          reason: "insufficient_token_allowance",
+          allowance: state.allowance.toString(),
+          maxTokenCostMicros: maxTokenCostMicros.toString(),
+          spender: this.config.paymasterAddress,
+        },
+      );
+    }
+  }
+
+  async quote(input: unknown, mode: QuoteMode = "final"): Promise<PaymasterQuote> {
     const parsed = parseQuoteInput(input);
     assertSupportedEntryPoint(parsed.entryPoint, this.config.supportedEntryPoints);
     const tokenAddress = this.config.tokenAddresses[parsed.chain.name];
@@ -344,6 +511,14 @@ export class PaymasterService {
       paymasterVerificationGasLimit: this.config.defaultPaymasterVerificationGasLimit,
       paymasterPostOpGasLimit: this.config.defaultPaymasterPostOpGasLimit,
     });
+    this.assertGasLimitsWithinCaps(gas);
+
+    const gasPriceGuidance = await this.fetchGasPriceGuidance();
+    this.assertGasFeesWithinCaps(
+      parsed.maxFeePerGas,
+      parsed.maxPriorityFeePerGas,
+      gasPriceGuidance,
+    );
 
     const totalGasLimit =
       gas.callGasLimit +
@@ -366,6 +541,15 @@ export class PaymasterService {
 
     const maxTokenCostMicros = (estimatedGasWei * exchangeRate) / WEI_PER_ETH;
     const boundedMaxTokenCostMicros = maxTokenCostMicros > 0n ? maxTokenCostMicros : 1n;
+
+    if (mode === "final") {
+      await this.assertSenderCanPay(
+        tokenAddress,
+        parsed.sender,
+        parsed.callData,
+        boundedMaxTokenCostMicros,
+      );
+    }
 
     const nowSeconds = Math.floor(this.nowMs() / 1000);
     const validAfterSeconds = nowSeconds - VALID_AFTER_GRACE_SECONDS;
@@ -429,8 +613,10 @@ export class PaymasterService {
     });
 
     // personal_sign (EIP-191) — MessageHashUtils.toEthSignedMessageHash on-chain matches
-    // signMessage({ raw: hash }) off-chain.
-    const quoteSignature = (await this.quoteSigner.signMessage({
+    // signMessage({ raw: hash }) off-chain. Stub data is signed by a non-signer key so it estimates
+    // like a real quote but fails validation (SIG_VALIDATION_FAILED) if anyone submits it.
+    const signer = mode === "final" ? this.quoteSigner : this.stubSigner;
+    const quoteSignature = (await signer.signMessage({
       message: { raw: signingHash },
     })) as `0x${string}`;
 
@@ -443,10 +629,6 @@ export class PaymasterService {
       .update(paymasterData.slice(2))
       .digest("hex")
       .slice(0, QUOTE_ID_LENGTH);
-
-    const gasPriceGuidance = this.config.gasPriceOracle
-      ? await this.config.gasPriceOracle.getGasPriceGuidance().catch(() => null)
-      : null;
 
     return {
       quoteId,
@@ -499,13 +681,16 @@ export class PaymasterService {
 
     const [userOperation, entryPoint, chainMaybe] = params;
 
-    const quote = await this.quote({
-      userOperation,
-      sender: isObject(userOperation) ? userOperation.sender : undefined,
-      entryPoint,
-      chain: chainMaybe,
-      token: "USDC",
-    });
+    const quote = await this.quote(
+      {
+        userOperation,
+        sender: isObject(userOperation) ? userOperation.sender : undefined,
+        entryPoint,
+        chain: chainMaybe,
+        token: "USDC",
+      },
+      method === "pm_getPaymasterStubData" ? "stub" : "final",
+    );
 
     return {
       paymaster: quote.paymaster,

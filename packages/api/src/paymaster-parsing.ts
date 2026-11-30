@@ -6,7 +6,7 @@ import {
   UINT128_MAX,
   isObject,
 } from "@agent-paymaster/shared";
-import { concatHex, toHex } from "viem";
+import { concatHex, decodeFunctionData, parseAbi, toHex } from "viem";
 
 const HEX_QUANTITY_PATTERN = /^0x[0-9a-fA-F]+$/;
 
@@ -274,3 +274,82 @@ export const packUint128Pair = (
     toUint128Hex(first, firstFieldName),
     toUint128Hex(second, secondFieldName),
   ]) as `0x${string}`;
+
+const ACCOUNT_EXECUTION_ABI = parseAbi([
+  "function execute(address target, uint256 value, bytes data)",
+  "function executeBatch(address[] targets, uint256[] values, bytes[] datas)",
+]);
+
+const TOKEN_GRANT_ABI = parseAbi([
+  "function permit(address owner, address spender, uint256 value, uint256 deadline, uint8 v, bytes32 r, bytes32 s)",
+  "function permit(address owner, address spender, uint256 value, uint256 deadline, bytes signature)",
+  "function approve(address spender, uint256 value)",
+]);
+
+interface TokenGrantQuery {
+  token: string;
+  owner: string;
+  spender: string;
+  minValue: bigint;
+}
+
+const decodeAccountCalls = (
+  callData: `0x${string}`,
+): Array<{ target: string; data: `0x${string}` }> => {
+  const decoded = decodeFunctionData({ abi: ACCOUNT_EXECUTION_ABI, data: callData });
+  if (decoded.functionName === "execute") {
+    const [target, , data] = decoded.args;
+    return [{ target, data }];
+  }
+
+  const [targets, , datas] = decoded.args;
+  return targets.map((target, index) => ({ target, data: datas[index] ?? "0x" }));
+};
+
+const callGrantsAllowance = (data: `0x${string}`, query: TokenGrantQuery): boolean => {
+  const decoded = decodeFunctionData({ abi: TOKEN_GRANT_ABI, data });
+  const spender = query.spender.toLowerCase();
+
+  if (decoded.functionName === "approve") {
+    const [grantedSpender, value] = decoded.args;
+    return grantedSpender.toLowerCase() === spender && value >= query.minValue;
+  }
+
+  const [owner, grantedSpender, value] = decoded.args;
+  return (
+    owner.toLowerCase() === query.owner.toLowerCase() &&
+    grantedSpender.toLowerCase() === spender &&
+    value >= query.minValue
+  );
+};
+
+/**
+ * Checks that the UserOperation's own execution grants the paymaster an allowance on `token`:
+ * the account callData must be ServoAccount `execute`/`executeBatch` containing a direct call to the
+ * token that is `approve(paymaster, ≥ minValue)` or `permit(sender, paymaster, ≥ minValue, …)`.
+ * Accounts with other execution interfaces must hold the allowance on-chain before quoting.
+ * This only decides whether Servo is willing to sign; on-chain execution still has to succeed.
+ */
+export const callDataGrantsTokenAllowance = (
+  callData: `0x${string}`,
+  query: TokenGrantQuery,
+): boolean => {
+  let calls: Array<{ target: string; data: `0x${string}` }>;
+  try {
+    calls = decodeAccountCalls(callData);
+  } catch {
+    return false;
+  }
+
+  const token = query.token.toLowerCase();
+  return calls.some(({ target, data }) => {
+    if (target.toLowerCase() !== token) {
+      return false;
+    }
+    try {
+      return callGrantsAllowance(data, query);
+    } catch {
+      return false;
+    }
+  });
+};

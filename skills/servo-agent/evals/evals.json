@@ -41,7 +41,7 @@
           "name": "shows_two_step_quote",
           "description": "Shows the stub→permit→final quote flow",
           "type": "llm_judge",
-          "criteria": "The response demonstrates calling pm_getPaymasterStubData first (to learn the USDC cost), then signing a permit, then calling pm_getPaymasterData with the permit"
+          "criteria": "The response demonstrates calling pm_getPaymasterStubData first (to learn the paymaster and USDC cost), then signing a permit, prepending that permit to the UserOperation callData (executeBatch) and calling pm_getPaymasterData for that exact final UserOperation"
         }
       ]
     },

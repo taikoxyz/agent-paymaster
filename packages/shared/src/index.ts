@@ -60,6 +60,35 @@ export const SERVO_PAYMASTER_MODE_ERC20 = 1;
  */
 export const SERVO_ERC20_PAYMASTER_DATA_NO_SIG_LENGTH = 118;
 
+/**
+ * Upper bounds on caller-influenced UserOperation gas fields. Both the API (before signing a quote) and the
+ * bundler (at admission) enforce these, so a sponsored or bundled op can never carry an unbounded gas budget.
+ * Each value can be overridden per service through environment variables.
+ */
+export const SERVO_GAS_LIMIT_DEFAULTS = {
+  maxCallGasLimit: 3_000_000n,
+  maxVerificationGasLimit: 1_500_000n,
+  maxPreVerificationGas: 300_000n,
+  maxPaymasterVerificationGasLimit: 500_000n,
+  maxPaymasterPostOpGasLimit: 200_000n,
+} as const;
+
+export type ServoGasLimitCaps = { -readonly [K in keyof typeof SERVO_GAS_LIMIT_DEFAULTS]: bigint };
+
+/** Parses a non-negative bigint env value, falling back on missing or malformed input. */
+export const parseBigIntWithFallback = (value: string | undefined, fallback: bigint): bigint => {
+  if (value === undefined || value.trim() === "") {
+    return fallback;
+  }
+
+  try {
+    const parsed = BigInt(value.trim());
+    return parsed >= 0n ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+};
+
 export const bigIntToHex = (value: bigint): HexString => {
   if (value < 0n) {
     throw new Error("Negative bigint cannot be encoded as hex quantity");
@@ -275,7 +304,11 @@ export interface ServoErc20PaymasterConfig {
   paymasterValidationGasLimit: bigint;
   /** Address to receive token payments. Servo sets this to the paymaster contract itself. */
   treasury: Address;
-  /** Optional: whether to permit any bundler (true) or enforce the on-chain bundler allowlist (false). */
+  /**
+   * Optional: whether to permit any bundler (true) or enforce the on-chain bundler allowlist (false).
+   * Defaults to false. Opening a signed quote to every EOA lets any caller submit it with its own
+   * beneficiary and collect the EntryPoint gas compensation from the paymaster deposit.
+   */
   allowAllBundlers?: boolean;
 }
 
@@ -302,7 +335,7 @@ export const encodeServoErc20PaymasterConfig = (cfg: ServoErc20PaymasterConfig):
   }
 
   // modeByte = (mode << 1) | allowAllBundlers
-  const allowAllBundlers = cfg.allowAllBundlers ?? true;
+  const allowAllBundlers = cfg.allowAllBundlers ?? false;
   const modeByte = (SERVO_PAYMASTER_MODE_ERC20 << 1) | (allowAllBundlers ? 1 : 0);
   const flagsByte = 0; // no prefund / constantFee / recipient
 
