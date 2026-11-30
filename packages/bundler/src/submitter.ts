@@ -1,6 +1,7 @@
 import {
   createPublicClient,
   createWalletClient,
+  encodeFunctionData,
   http,
   isAddress,
   parseAbi,
@@ -39,6 +40,17 @@ export interface SubmissionClient {
   getBalance(address: HexString): Promise<bigint>;
   /** Reads ServoPaymaster.isBundlerAllowed(bundler). Optional so test doubles can omit it. */
   isBundlerAllowed?(paymaster: HexString, bundler: HexString): Promise<boolean>;
+  /**
+   * Simulates handleOps (eth_simulateV1) and returns the emitted logs. handleOps does not revert when a
+   * paymaster postOp fails, so this is the only pre-submission signal that an op would go unpaid.
+   * Optional so test doubles can omit it; the production client always implements it.
+   */
+  simulateHandleOpsLogs?(
+    entryPoint: HexString,
+    operations: ReturnType<typeof packUserOperation>[],
+    beneficiary: HexString,
+    gas: bigint,
+  ): Promise<UserOperationReceiptLog[]>;
 }
 
 export interface SubmissionReceipt {
@@ -133,6 +145,13 @@ export const computeSimulationGasLimit = (userOperations: UserOperation[]): bigi
 
   return (totalGas * SIMULATION_GAS_MULTIPLIER_NUM) / SIMULATION_GAS_MULTIPLIER_DEN;
 };
+
+interface SimulatedBlock {
+  calls?: Array<{
+    status: HexString;
+    logs: Array<{ address: HexString; data: HexString; topics: HexString[] }>;
+  }>;
+}
 
 const BUNDLER_ALLOWLIST_ABI = parseAbi([
   "function isBundlerAllowed(address bundler) view returns (bool)",
@@ -256,6 +275,51 @@ class ViemSubmissionClient implements SubmissionClient {
     return this.publicClient.getBalance({ address });
   }
 
+  async simulateHandleOpsLogs(
+    entryPoint: HexString,
+    operations: ReturnType<typeof packUserOperation>[],
+    beneficiary: HexString,
+    gas: bigint,
+  ): Promise<UserOperationReceiptLog[]> {
+    const data = encodeFunctionData({
+      abi: ENTRY_POINT_ABI,
+      functionName: "handleOps",
+      args: [operations, beneficiary],
+    });
+    // Pin the simulated block's base fee to the chain's current one so accounts cannot branch on the
+    // zero base fee some nodes use for simulated blocks.
+    const latest = await this.publicClient.getBlock();
+    const blocks = (await this.publicClient.request({
+      method: "eth_simulateV1",
+      params: [
+        {
+          blockStateCalls: [
+            {
+              blockOverrides: {
+                ...(latest.baseFeePerGas !== null
+                  ? { baseFeePerGas: toHex(latest.baseFeePerGas) }
+                  : {}),
+              },
+              calls: [{ from: this.account.address, to: entryPoint, data, gas: toHex(gas) }],
+            },
+          ],
+          validation: false,
+        },
+        "latest",
+      ],
+    } as never)) as SimulatedBlock[];
+
+    const call = blocks[0]?.calls?.[0];
+    if (call === undefined) {
+      throw new Error("eth_simulateV1 returned no call result");
+    }
+    if (call.status !== "0x1") {
+      throw new Error("handleOps reverted in eth_simulateV1");
+    }
+
+    return call.logs.map((log) => ({ address: log.address, data: log.data, topics: log.topics }));
+  }
+
   async isBundlerAllowed(paymaster: HexString, bundler: HexString): Promise<boolean> {
     return this.publicClient.readContract({
       address: paymaster,
@@ -279,6 +343,7 @@ export class BundlerSubmitter {
   private readonly processStartedAt = Date.now();
   private allowlistCheckedAt: number | null = null;
   private allowlistError: string | null = null;
+  private simulationPauseReason: string | null = null;
 
   private running = false;
   private timer: NodeJS.Timeout | null = null;
@@ -474,10 +539,19 @@ export class BundlerSubmitter {
         });
       }
     } catch (error) {
-      logEvent("warn", "bundler.allowlist_check_failed", {
-        error: extractBundlerErrorReason(error),
-      });
+      // Fail closed: an unverifiable allowlist means bundles may all fail validation.
+      const reason = extractBundlerErrorReason(error);
+      this.allowlistError = `bundler allowlist check failed: ${reason}`;
+      this.allowlistCheckedAt = null;
+      logEvent("warn", "bundler.allowlist_check_failed", { error: reason });
     }
+
+    this.syncSubmissionPause();
+  }
+
+  /** Admission stays closed while the submitter could not land or verify bundles. */
+  private syncSubmissionPause(): void {
+    this.service.setSubmissionPauseReason(this.allowlistError ?? this.simulationPauseReason);
   }
 
   private async recoverSubmittedTransactions(): Promise<void> {
@@ -658,6 +732,12 @@ export class BundlerSubmitter {
       return;
     }
 
+    if (
+      !(await this.dropUnpaidOperations(activeClaim, packedOperations, simulationGas, userOpHashes))
+    ) {
+      return;
+    }
+
     let transactionHash: HexString;
     try {
       transactionHash = await this.client.submitHandleOps(simulation.request);
@@ -689,6 +769,84 @@ export class BundlerSubmitter {
     if (receipt) {
       this.finalizeSubmittedTransaction(transactionHash, activeClaim.userOperations, receipt);
     }
+  }
+
+  /**
+   * Returns true when every claimed op would pay the paymaster. Ops whose simulated postOp reverts are
+   * failed (and their senders penalized); the rest are released for the next tick. Fails closed: if the
+   * simulation cannot run, nothing is sent and admission pauses until it works again.
+   *
+   * Best-effort only: state can change between this simulation and inclusion (e.g. the account owner
+   * moves USDC in a separate transaction). The bundler circuit breaker bounds what still slips through.
+   */
+  private async dropUnpaidOperations(
+    claim: ClaimedUserOperations,
+    packedOperations: ReturnType<typeof packUserOperation>[],
+    gas: bigint,
+    userOpHashes: string[],
+  ): Promise<boolean> {
+    const client = this.client;
+    if (client.simulateHandleOpsLogs === undefined) {
+      return true;
+    }
+
+    let logs: UserOperationReceiptLog[];
+    try {
+      logs = await client.simulateHandleOpsLogs(
+        claim.entryPoint,
+        packedOperations,
+        this.beneficiaryAddress,
+        gas,
+      );
+    } catch (error) {
+      const reason = extractBundlerErrorReason(error);
+      this.service.releaseUserOperations(userOpHashes);
+      this.lastError = `postOp simulation unavailable: ${reason}`;
+      this.simulationPauseReason = this.lastError;
+      this.syncSubmissionPause();
+      logEvent("warn", "bundler.postop_simulation_failed", {
+        entryPoint: claim.entryPoint,
+        operationCount: claim.userOperations.length,
+        reason,
+      });
+      return false;
+    }
+
+    if (this.simulationPauseReason !== null) {
+      this.simulationPauseReason = null;
+      this.syncSubmissionPause();
+    }
+
+    const executions = collectUserOperationExecutions(claim.entryPoint, logs);
+    const missing = claim.userOperations.filter((operation) => !executions.has(operation.hash));
+    if (missing.length > 0) {
+      // Likely a node/log-shape quirk rather than an attack: hold the ops instead of failing them.
+      this.service.releaseUserOperations(userOpHashes);
+      this.lastError = "postOp simulation returned no UserOperationEvent for some ops";
+      logEvent("warn", "bundler.postop_simulation_incomplete", {
+        userOpHashes: missing.map((operation) => operation.hash),
+      });
+      return false;
+    }
+
+    const unpaid = claim.userOperations.filter(
+      (operation) => executions.get(operation.hash)?.postOpReverted === true,
+    );
+    if (unpaid.length === 0) {
+      return true;
+    }
+
+    const unpaidHashes = new Set(unpaid.map((operation) => operation.hash));
+    for (const operation of unpaid) {
+      this.service.markUserOperationFailed(operation.hash, POST_OP_REVERTED_REASON);
+      logEvent("warn", "bundler.unpaid_operation_dropped", {
+        userOpHash: operation.hash,
+        sender: operation.userOperation.sender,
+        reason: POST_OP_REVERTED_REASON,
+      });
+    }
+    this.service.releaseUserOperations(userOpHashes.filter((hash) => !unpaidHashes.has(hash)));
+    return false;
   }
 
   private finalizeSubmittedTransaction(

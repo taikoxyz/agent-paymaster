@@ -261,6 +261,125 @@ describe("bundler reputation for unpaid operations", () => {
     ).toBe("sender_throttled");
   });
 
+  class SimulatingClient extends ReceiptClient {
+    simulation: UserOperationReceiptLog[] | Error = [];
+
+    async simulateHandleOpsLogs(): Promise<UserOperationReceiptLog[]> {
+      if (this.simulation instanceof Error) {
+        throw this.simulation;
+      }
+      return this.simulation;
+    }
+  }
+
+  const submitterFor = (service: BundlerService, client: SubmissionClient) =>
+    new BundlerSubmitter(service, {
+      chainRpcUrl: "http://127.0.0.1:0",
+      privateKey: SUBMITTER_KEY,
+      client,
+    });
+
+  it("drops ops whose simulated postOp reverts instead of submitting them", async () => {
+    const service = createService({ reputationThrottleFailures: 1 });
+    const client = new SimulatingClient();
+    const hash = (await service.sendUserOperation(op(), ENTRY_POINT)) as HexString;
+    client.simulation = [postOpRevertLog(hash), userOperationEventLog(hash, false)];
+
+    await submitterFor(service, client).tick();
+
+    expect(client.submitted).toBe(0);
+    expect(service.getHealth().operationalMetrics.simulationFailureReasons).toEqual({
+      postop_reverted: 1,
+    });
+    expect(
+      await rejectionReason(service.sendUserOperation(op({ nonce: "0x2" }), ENTRY_POINT)),
+    ).toBe("sender_throttled");
+  });
+
+  it("submits ops whose simulation shows the paymaster gets paid", async () => {
+    const service = createService();
+    const client = new SimulatingClient();
+    const hash = (await service.sendUserOperation(op(), ENTRY_POINT)) as HexString;
+    client.simulation = [userOperationEventLog(hash, true)];
+
+    await submitterFor(service, client).tick();
+
+    expect(client.submitted).toBe(1);
+  });
+
+  it("fails closed when the postOp simulation cannot run", async () => {
+    const service = createService();
+    const client = new SimulatingClient();
+    client.simulation = new Error("eth_simulateV1 not supported");
+    await service.sendUserOperation(op(), ENTRY_POINT);
+    const submitter = submitterFor(service, client);
+
+    await submitter.tick();
+
+    expect(client.submitted).toBe(0);
+    expect(service.getPendingUserOperationsCount()).toBe(1);
+    expect(submitter.getHealth().lastError).toContain("postOp simulation unavailable");
+  });
+
+  it("opens the circuit breaker after unpaid inclusions and closes it after cooldown", async () => {
+    const service = createService({
+      circuitBreaker: { maxUnpaidOperations: 1, cooldownMs: 20 },
+    });
+    const client = new ReceiptClient();
+    const hash = (await service.sendUserOperation(op(), ENTRY_POINT)) as HexString;
+    client.receipt = receipt("success", [
+      postOpRevertLog(hash),
+      userOperationEventLog(hash, false),
+    ]);
+    await submitterFor(service, client).tick();
+
+    const otherSender = op({ sender: "0x2222222222222222222222222222222222222222" });
+    expect(await rejectionReason(service.sendUserOperation(otherSender, ENTRY_POINT))).toBe(
+      "circuit_open",
+    );
+    expect(service.getHealth()).toMatchObject({
+      status: "degraded",
+      circuitBreaker: { open: true },
+    });
+    expect(service.claimPendingUserOperations(1)).toBeNull();
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await expect(service.sendUserOperation(otherSender, ENTRY_POINT)).resolves.toMatch(/^0x/);
+  });
+
+  it("closes admission while the postOp simulation is unavailable and reopens when it works", async () => {
+    const service = createService();
+    const client = new SimulatingClient();
+    client.simulation = new Error("eth_simulateV1 not supported");
+    const hash = (await service.sendUserOperation(op(), ENTRY_POINT)) as HexString;
+    const submitter = submitterFor(service, client);
+
+    await submitter.tick();
+    expect(
+      await rejectionReason(service.sendUserOperation(op({ nonce: "0x2" }), ENTRY_POINT)),
+    ).toBe("submission_paused");
+
+    // A working simulation on the next tick lands the held op and reopens admission.
+    client.simulation = [userOperationEventLog(hash, true)];
+    await submitter.tick();
+    expect(client.submitted).toBe(1);
+    await expect(service.sendUserOperation(op({ nonce: "0x2" }), ENTRY_POINT)).resolves.toMatch(
+      /^0x/,
+    );
+  });
+
+  it("holds ops when the simulation is missing their UserOperationEvent", async () => {
+    const service = createService();
+    const client = new SimulatingClient();
+    client.simulation = [];
+    await service.sendUserOperation(op(), ENTRY_POINT);
+
+    await submitterFor(service, client).tick();
+
+    expect(client.submitted).toBe(0);
+    expect(service.getPendingUserOperationsCount()).toBe(1);
+  });
+
   it("holds pending ops and reports degraded health while the submitter is not allowlisted", async () => {
     const client = new ReceiptClient();
     client.allowlisted = false;
@@ -279,6 +398,32 @@ describe("bundler reputation for unpaid operations", () => {
     expect(submitter.getHealth().lastError).toContain("bundler allowlist");
     expect(client.submitted).toBe(0);
     expect(service.getPendingUserOperationsCount()).toBe(1);
+    // Admission closes too, so new ops are not accepted only to expire.
+    expect(
+      await rejectionReason(service.sendUserOperation(op({ nonce: "0x2" }), ENTRY_POINT)),
+    ).toBe("submission_paused");
+  });
+
+  it("pauses when the allowlist cannot be verified", async () => {
+    class FailingAllowlistClient extends ReceiptClient {
+      async isBundlerAllowed(): Promise<boolean> {
+        throw new Error("rpc down");
+      }
+    }
+    const service = createService();
+    await service.sendUserOperation(op(), ENTRY_POINT);
+    const client = new FailingAllowlistClient();
+    const submitter = new BundlerSubmitter(service, {
+      chainRpcUrl: "http://127.0.0.1:0",
+      privateKey: SUBMITTER_KEY,
+      client,
+      allowlistPaymasters: [SERVO_PAYMASTER],
+    });
+
+    await submitter.tick();
+
+    expect(client.submitted).toBe(0);
+    expect(submitter.getHealth().lastError).toContain("allowlist check failed");
   });
 });
 

@@ -7,8 +7,8 @@ export interface TokenState {
 }
 
 /**
- * Reads the sender's token balance and its allowance to the paymaster. Used before signing a
- * final quote so Servo never signs for a sender that cannot pay in postOp.
+ * Reads the sender's token balance and its allowance to the paymaster. Used before signing a final
+ * quote to refuse senders that cannot pay at quote time (a point-in-time check, not a guarantee).
  */
 export interface TokenStateReader {
   getTokenState(token: string, owner: string, spender: string): Promise<TokenState>;

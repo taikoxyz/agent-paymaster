@@ -294,7 +294,30 @@ interface BundlerConfigInput {
   minPriorityFeePerGas?: bigint;
   /** When set, maxFeePerGas must cover the current base fee plus minPriorityFeePerGas. */
   baseFeeReader?: BaseFeeReader;
+  /**
+   * Global stop when included ops leave the paymaster or submitter unpaid. Per-sender reputation cannot
+   * bound an attacker with unlimited counterfactual senders; this caps total loss per window. Tradeoff:
+   * tripping it closes the bundler for everyone, so a determined attacker can use it to deny service.
+   */
+  circuitBreaker?: Partial<CircuitBreakerConfig>;
 }
+
+export interface CircuitBreakerConfig {
+  /** Unpaid inclusions within `windowMs` that open the breaker. */
+  maxUnpaidOperations: number;
+  /** Summed actualGasCost (wei) of unpaid inclusions within `windowMs` that opens the breaker. */
+  maxUnpaidGasCostWei: bigint;
+  windowMs: number;
+  /** How long admission and submission stay closed once the breaker opens. */
+  cooldownMs: number;
+}
+
+const DEFAULT_CIRCUIT_BREAKER: CircuitBreakerConfig = {
+  maxUnpaidOperations: 3,
+  maxUnpaidGasCostWei: 2_000_000_000_000_000n, // 0.002 ETH
+  windowMs: 10 * 60 * 1000,
+  cooldownMs: 30 * 60 * 1000,
+};
 
 interface BundlerConfig {
   chainId: number;
@@ -321,6 +344,7 @@ interface BundlerConfig {
   allowedPaymasters: string[] | null;
   gasLimitCaps: ServoGasLimitCaps;
   minPriorityFeePerGas: bigint;
+  circuitBreaker: CircuitBreakerConfig;
 }
 
 const resolveChainById = (chainId: number): Chain | undefined => {
@@ -355,6 +379,9 @@ export class BundlerService {
   private readonly simulationFailureReasons = new Map<string, number>();
   private readonly revertReasons = new Map<string, number>();
   private bundleSequence = 0;
+  private readonly unpaidInclusions: Array<{ at: number; gasCost: bigint }> = [];
+  private circuitOpenUntil: number | null = null;
+  private submissionPauseReason: string | null = null;
   private userOpsAcceptedTotal = 0;
   private userOpsIncludedTotal = 0;
   private userOpsFailedTotal = 0;
@@ -392,6 +419,7 @@ export class BundlerService {
           : config.allowedPaymasters.map((paymaster) => normalizeAddress(paymaster)),
       gasLimitCaps: { ...SERVO_GAS_LIMIT_DEFAULTS, ...config.gasLimitCaps },
       minPriorityFeePerGas: config.minPriorityFeePerGas ?? 0n,
+      circuitBreaker: { ...DEFAULT_CIRCUIT_BREAKER, ...config.circuitBreaker },
     };
     this.reputation = new SenderReputationTracker(this.config, persistence);
     this.gasSimulator = config.gasSimulator;
@@ -530,6 +558,15 @@ export class BundlerService {
       mempoolAgeMs,
       mempoolAgeDistribution,
       operationalMetrics,
+      circuitBreaker: {
+        open: this.circuitOpenUntil !== null && this.circuitOpenUntil > now,
+        openUntil:
+          this.circuitOpenUntil === null ? null : new Date(this.circuitOpenUntil).toISOString(),
+        recentUnpaidOperations: this.unpaidInclusions.filter(
+          (entry) => now - entry.at <= this.config.circuitBreaker.windowMs,
+        ).length,
+      },
+      ...(this.getBlockedReason(now) !== null ? { status: "degraded" as const } : {}),
     };
   }
 
@@ -799,7 +836,80 @@ export class BundlerService {
     };
   }
 
+  /**
+   * Lets the submitter close admission while it cannot land bundles (e.g. not on the paymaster
+   * allowlist), so ops are not accepted only to expire. Pass null to reopen.
+   */
+  setSubmissionPauseReason(reason: string | null): void {
+    this.submissionPauseReason = reason;
+  }
+
+  /** True while the unpaid-inclusion circuit breaker blocks both admission and submission. */
+  isCircuitOpen(now = Date.now()): boolean {
+    if (this.circuitOpenUntil === null) {
+      return false;
+    }
+    if (now < this.circuitOpenUntil) {
+      return true;
+    }
+    this.circuitOpenUntil = null;
+    logEvent("info", "bundler.circuit_closed", {});
+    return false;
+  }
+
+  /**
+   * Why admission is currently closed, or null when open. A submission pause only closes admission:
+   * the submitter keeps claiming so it can re-check and clear the condition that paused it.
+   */
+  getBlockedReason(now = Date.now()): string | null {
+    if (this.isCircuitOpen(now)) {
+      return "circuit_open";
+    }
+
+    return this.submissionPauseReason === null ? null : "submission_paused";
+  }
+
+  private recordUnpaidInclusion(gasCost: bigint, now = Date.now()): void {
+    const { windowMs, maxUnpaidOperations, maxUnpaidGasCostWei, cooldownMs } =
+      this.config.circuitBreaker;
+    this.unpaidInclusions.push({ at: now, gasCost });
+    while (this.unpaidInclusions.length > 0 && now - this.unpaidInclusions[0].at > windowMs) {
+      this.unpaidInclusions.shift();
+    }
+
+    const totalGasCost = this.unpaidInclusions.reduce((sum, entry) => sum + entry.gasCost, 0n);
+    if (
+      this.unpaidInclusions.length >= maxUnpaidOperations ||
+      totalGasCost >= maxUnpaidGasCostWei
+    ) {
+      this.circuitOpenUntil = now + cooldownMs;
+      logEvent("error", "bundler.circuit_opened", {
+        unpaidOperations: this.unpaidInclusions.length,
+        unpaidGasCostWei: totalGasCost.toString(),
+        openUntil: new Date(this.circuitOpenUntil).toISOString(),
+      });
+      // Start the next window fresh so a short cooldown cannot re-trip on already-counted entries.
+      this.unpaidInclusions.length = 0;
+    }
+  }
+
+  private recordReputationFailure(userOperation: UserOperation): void {
+    this.reputation.recordDeterministicFailure(userOperation.sender);
+  }
+
   async sendUserOperation(userOperationInput: unknown, entryPointInput: unknown): Promise<string> {
+    const blocked = this.getBlockedReason();
+    if (blocked !== null) {
+      throw new BundlerRpcError(
+        RPC_RESOURCE_UNAVAILABLE,
+        "Bundler is temporarily not accepting UserOperations",
+        {
+          reason: blocked,
+          ...(this.submissionPauseReason ? { detail: this.submissionPauseReason } : {}),
+        },
+      );
+    }
+
     if (!this.config.acceptUserOperations) {
       throw new BundlerRpcError(
         RPC_RESOURCE_UNAVAILABLE,
@@ -863,7 +973,7 @@ export class BundlerService {
         await this.admissionSimulator.simulateValidation(preparedUserOperation, parsed.entryPoint);
       } catch (error) {
         const reason = error instanceof Error ? error.message : "validation_failed";
-        this.reputation.recordDeterministicFailure(preparedUserOperation.sender);
+        this.recordReputationFailure(preparedUserOperation);
         throw new BundlerRpcError(
           RPC_INVALID_PARAMS,
           `UserOperation validation failed: ${reason}`,
@@ -965,6 +1075,10 @@ export class BundlerService {
       throw new BundlerRpcError(RPC_INVALID_PARAMS, "maxOperations must be a positive integer", {
         reason: "bundle_size_invalid",
       });
+    }
+
+    if (this.isCircuitOpen()) {
+      return null;
     }
 
     const candidates = [...this.userOperations.values()]
@@ -1108,7 +1222,8 @@ export class BundlerService {
         operation.reason ?? submission.reason ?? submission.revertReason ?? "execution_reverted",
       );
       if (operation.reason !== null && PENALIZED_FAILURE_REASONS.has(operation.reason)) {
-        this.reputation.recordDeterministicFailure(operation.userOperation.sender);
+        this.recordReputationFailure(operation.userOperation);
+        this.recordUnpaidInclusion(gasCost);
       }
     }
 
@@ -1186,7 +1301,7 @@ export class BundlerService {
     operation.finalizedAt = Date.now();
     this.userOpsFailedTotal += 1;
     incrementReasonCounter(this.simulationFailureReasons, reason);
-    this.reputation.recordDeterministicFailure(operation.userOperation.sender);
+    this.recordReputationFailure(operation.userOperation);
     this.persistFinalizedOperation(operation);
     this.persistence?.removePendingOperation(userOpHash);
     this.enforceFinalizedRetention();
@@ -1547,6 +1662,24 @@ if (process.env.NODE_ENV !== "test") {
         process.env.BUNDLER_MIN_PRIORITY_FEE_PER_GAS,
         1_000_000n,
       ),
+      circuitBreaker: {
+        maxUnpaidOperations: parsePositiveIntegerWithFallback(
+          process.env.BUNDLER_CIRCUIT_MAX_UNPAID_OPS,
+          DEFAULT_CIRCUIT_BREAKER.maxUnpaidOperations,
+        ),
+        maxUnpaidGasCostWei: parseBigIntWithFallback(
+          process.env.BUNDLER_CIRCUIT_MAX_UNPAID_GAS_COST_WEI,
+          DEFAULT_CIRCUIT_BREAKER.maxUnpaidGasCostWei,
+        ),
+        windowMs: parsePositiveIntegerWithFallback(
+          process.env.BUNDLER_CIRCUIT_WINDOW_MS,
+          DEFAULT_CIRCUIT_BREAKER.windowMs,
+        ),
+        cooldownMs: parsePositiveIntegerWithFallback(
+          process.env.BUNDLER_CIRCUIT_COOLDOWN_MS,
+          DEFAULT_CIRCUIT_BREAKER.cooldownMs,
+        ),
+      },
       gasLimitCaps: {
         maxCallGasLimit: parseBigIntWithFallback(
           process.env.BUNDLER_MAX_CALL_GAS_LIMIT,

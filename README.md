@@ -89,6 +89,7 @@ Optional bundler tuning:
 - `BUNDLER_MAX_FINALIZED_OPERATIONS` defaults to `10000` and bounds retained finalized UserOp records.
 - `BUNDLER_ALLOWED_PAYMASTERS` (or `PAYMASTER_ADDRESS`) is required with a submitter key; ops for any other paymaster, or unsponsored ops, are rejected. The submitter EOA must be on `ServoPaymaster`'s bundler allowlist.
 - `BUNDLER_MIN_PRIORITY_FEE_PER_GAS` and `BUNDLER_MAX_*_GAS_LIMIT` / `BUNDLER_MAX_PRE_VERIFICATION_GAS` set admission fee floors and gas caps.
+- Before sending, the submitter replays `handleOps` with `eth_simulateV1` and drops ops whose paymaster `postOp` would revert. This is best-effort (state can change before inclusion), so `BUNDLER_CIRCUIT_*` pauses admission and submission if included ops still go unpaid.
 
 API hardening knobs: `PAYMASTER_MAX_FEE_PER_GAS_WEI` (default 1 gwei), `PAYMASTER_MAX_FEE_GUIDANCE_MULTIPLIER` (default 10), `PAYMASTER_MAX_*_GAS_LIMIT`, `TRUSTED_PROXY_HOPS` (default 1), `TRUST_CF_CONNECTING_IP` (default false) and `RPC_MAX_BODY_BYTES` (default 128 KiB).
 
@@ -132,7 +133,7 @@ pnpm --filter @agent-paymaster/paymaster-contracts deploy:factory:taiko-hoodi
 
 Key contracts in `packages/paymaster-contracts/src`:
 
-- `ServoPaymaster.sol` — wrapper that inherits Pimlico's audited `SingletonPaymasterV7` directly from the upstream `pimlicolabs/singleton-paymaster` submodule, and adds an admin-gated `withdrawToken` sweep for the pooled USDC treasury; Pimlico's unused-gas penalty recovery is inherited unchanged. Servo signs ERC-20 mode quotes off-chain with a `personal_sign`-compatible Pimlico hash; the 5% surcharge is baked into the signed `exchangeRate`. Deployed on Taiko Alethia at `0x15a5451FeDc348312F1B59F7D930D494B7A73393`.
+- `ServoPaymaster.sol` — wrapper that inherits Pimlico's audited `SingletonPaymasterV7` directly from the upstream `pimlicolabs/singleton-paymaster` submodule, and adds an admin-gated `withdrawToken` sweep for the pooled USDC treasury; Pimlico's unused-gas penalty recovery is inherited unchanged. It also enforces Servo's sponsorship policy on-chain (ERC-20 mode only, bundler allowlist on, admin-set `sponsorshipLimits` for fees and gas), so a leaked signer key cannot sign free or unbounded sponsorship. Servo signs ERC-20 mode quotes off-chain with a `personal_sign`-compatible Pimlico hash; the 5% surcharge is baked into the signed `exchangeRate`. Deployed on Taiko Alethia at `0x15a5451FeDc348312F1B59F7D930D494B7A73393`.
 - `Permit4337Account.sol` — minimal ERC-4337 account with ERC-1271 permit support (smoke-test helper).
 - `ServoAccount.sol` — canonical Servo single-owner ERC-4337 account with `execute`, `executeBatch`, ERC-1271 validation, and ERC-721 safe-receive support via OpenZeppelin `ERC721Holder`.
 - `ServoAccountFactory.sol` — deterministic CREATE2 factory for ServoAccount deployment and address derivation. Deployed on Taiko Alethia at `0x27A8169f8C837D66497b4FD1002ef178F88cc1D6`.
