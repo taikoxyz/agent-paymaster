@@ -83,6 +83,12 @@ function createTestStack(options?: {
         priceProvider: new StaticPriceProvider(options?.usdcPerEthMicros ?? USDC_PER_ETH_MICROS),
         quoteSignerPrivateKey: TEST_QUOTE_SIGNER_PRIVATE_KEY,
         paymasterAddress: TEST_PAYMASTER_ADDRESS,
+        // Fixtures quote at 10 gwei; keep the hermetic stack off the public RPC.
+        maxFeePerGasWei: 100_000_000_000n,
+        gasPriceOracle: { getGasPriceGuidance: async () => null },
+        tokenStateReader: {
+          getTokenState: async () => ({ balance: 10n ** 18n, allowance: 10n ** 18n }),
+        },
         tokenAddresses: {
           taikoMainnet: TEST_TOKEN_ADDRESS,
           taikoHoodi: TEST_TOKEN_ADDRESS,

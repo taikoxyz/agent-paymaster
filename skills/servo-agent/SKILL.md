@@ -44,7 +44,7 @@ The agent has a private key and USDC but no smart account. The account address i
 Call the factory's `getAddress(owner, salt)` view function. This is a pure read — no transaction needed.
 
 ```typescript
-import { createPublicClient, http, parseAbi, encodeFunctionData } from "viem";
+import { createPublicClient, encodeFunctionData, http, maxUint256, parseAbi } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
 const owner = privateKeyToAccount("0x<agent-private-key>");
@@ -168,6 +168,8 @@ const stub = (await stubResponse.json()).result;
 
 ### Step 6 — Sign USDC permit (ERC-2612)
 
+Skip this step if the account already has a USDC allowance to the paymaster that covers `stub.maxTokenCostMicros` (Servo checks it on-chain before signing the final quote).
+
 The agent signs a permit authorizing the paymaster to pull USDC from the smart account. The `owner` in the permit is the **smart account address**, not the EOA — the EOA just provides the signature. The paymaster contract calls `isValidSignature()` (ERC-1271) on the smart account to verify.
 
 ```typescript
@@ -199,18 +201,42 @@ const permitSignature = await owner.signTypedData({
   message: {
     owner: accountAddress, // smart account, NOT the EOA
     spender: stub.paymaster, // paymaster pulls USDC
-    value: BigInt(stub.maxTokenCostMicros),
+    // Unlimited allowance: the final quote is slightly larger than the stub (the permit call adds
+    // gas), and Servo refuses to sign unless the permitted value covers the final maxTokenCost.
+    value: maxUint256,
     nonce: permitNonce,
     deadline: BigInt(stub.validUntil),
   },
 });
 ```
 
-### Step 7 — Get final quote with permit
+### Step 7 — Get final quote with the permit inside callData
+
+The permit must execute **on-chain inside the same UserOperation**, so prepend it to the account's `callData` with `executeBatch`. Servo does not read permits from side parameters: if the allowance is not granted by the UserOp itself (or already on-chain), `pm_getPaymasterData` is rejected with `insufficient_token_allowance`.
 
 Use the same `maxFeePerGas` from Step 5 — the quote must be priced consistently.
 
 ```typescript
+// USDC supports the ERC-1271-friendly bytes-signature permit variant.
+const permitCall = encodeFunctionData({
+  abi: parseAbi([
+    "function permit(address owner, address spender, uint256 value, uint256 deadline, bytes signature)",
+  ]),
+  functionName: "permit",
+  args: [accountAddress, stub.paymaster, maxUint256, BigInt(stub.validUntil), permitSignature],
+});
+
+// [permit, ...your real calls] — here the single action from Step 4.
+const finalCallData = encodeFunctionData({
+  abi: accountAbi,
+  functionName: "executeBatch",
+  args: [
+    [USDC, "0x<target-contract>"],
+    [0n, 0n],
+    [permitCall, "0x<encoded-call>"],
+  ],
+});
+
 const finalResponse = await fetch(SERVO_RPC, {
   method: "POST",
   headers: { "Content-Type": "application/json" },
@@ -224,20 +250,13 @@ const finalResponse = await fetch(SERVO_RPC, {
         nonce: "0x0",
         factory,
         factoryData,
-        callData,
+        callData: finalCallData,
         maxFeePerGas: gasGuidance.suggestedMaxFeePerGas,
         maxPriorityFeePerGas: gasGuidance.suggestedMaxPriorityFeePerGas,
         signature: "0x",
       },
       ENTRY_POINT,
       "taikoMainnet",
-      {
-        permit: {
-          value: stub.maxTokenCostMicros,
-          deadline: String(stub.validUntil),
-          signature: permitSignature,
-        },
-      },
     ],
   }),
 });
@@ -261,7 +280,7 @@ const userOpHash = getUserOperationHash({
     nonce: 0n,
     factory: FACTORY,
     factoryData,
-    callData,
+    callData: finalCallData,
     callGasLimit: BigInt(quote.callGasLimit),
     verificationGasLimit: BigInt(quote.verificationGasLimit),
     preVerificationGas: BigInt(quote.preVerificationGas),
@@ -294,7 +313,7 @@ const sendResponse = await fetch(SERVO_RPC, {
         nonce: "0x0",
         factory,
         factoryData,
-        callData,
+        callData: finalCallData,
         callGasLimit: quote.callGasLimit,
         verificationGasLimit: quote.verificationGasLimit,
         preVerificationGas: quote.preVerificationGas,
@@ -334,7 +353,7 @@ const checkReceipt = async (hash: string) => {
 
 If you already have a deployed 4337 account (ServoAccount, Safe, Kernel, etc.), skip Steps 1-3. Omit `factory`/`factoryData` and use your account's own `callData` encoding. The rest of the flow (Steps 5-9) is the same.
 
-**For non-ServoAccount wallets**: encode `callData` using your account's native interface (e.g., Safe's `executeUserOp`, Kernel's `execute`). The paymaster doesn't care which account implementation you use.
+**For non-ServoAccount wallets**: encode `callData` using your account's native interface (e.g., Safe's `executeUserOp`, Kernel's `execute`). Servo only recognizes an in-UserOp USDC permit/approve inside ServoAccount `execute`/`executeBatch` callData, so other wallets must give the paymaster a USDC allowance of at least `maxTokenCost` on-chain before calling `pm_getPaymasterData`.
 
 **ERC-1271 requirement**: The USDC permit's `owner` is the smart account, but the EOA signs it. USDC calls `isValidSignature()` on the account to verify. ServoAccount, Safe, and Kernel all implement this — but verify your account does too.
 
@@ -344,16 +363,16 @@ If you already have a deployed 4337 account (ServoAccount, Safe, Kernel, etc.), 
 
 All methods go to `POST https://api-production-cdfe.up.railway.app/rpc`
 
-| Method                        | Purpose                                                                 |
-| ----------------------------- | ----------------------------------------------------------------------- |
-| `pm_getPaymasterStubData`     | Estimate gas + USDC cost (no permit needed)                             |
-| `pm_getPaymasterData`         | Get signed paymaster fields (pass permit in 4th param `context.permit`) |
-| `pm_supportedEntryPoints`     | List supported entry points                                             |
-| `pm_getCapabilities`          | Supported chains, tokens, factory address, gas price guidance           |
-| `eth_sendUserOperation`       | Submit signed UserOp to bundler                                         |
-| `eth_getUserOperationReceipt` | Check if UserOp was included                                            |
-| `eth_getUserOperationByHash`  | Lookup UserOp by hash                                                   |
-| `eth_chainId`                 | Returns chain ID (hex)                                                  |
+| Method                        | Purpose                                                        |
+| ----------------------------- | -------------------------------------------------------------- |
+| `pm_getPaymasterStubData`     | Estimate gas + USDC cost (no permit needed; never submittable) |
+| `pm_getPaymasterData`         | Get signed paymaster fields for the exact final UserOp         |
+| `pm_supportedEntryPoints`     | List supported entry points                                    |
+| `pm_getCapabilities`          | Supported chains, tokens, factory address, gas price guidance  |
+| `eth_sendUserOperation`       | Submit signed UserOp to bundler                                |
+| `eth_getUserOperationReceipt` | Check if UserOp was included                                   |
+| `eth_getUserOperationByHash`  | Lookup UserOp by hash                                          |
+| `eth_chainId`                 | Returns chain ID (hex)                                         |
 
 ### Quote response shape
 
@@ -395,7 +414,11 @@ All methods go to `POST https://api-production-cdfe.up.railway.app/rpc`
 
 **Permit owner ≠ EOA.** The `owner` in the USDC permit is the **smart account** address, not the private key's EOA address. The EOA _signs_ the permit, but the permit says "the smart account authorizes the paymaster to pull its USDC." This is the #1 source of integration bugs.
 
-**Stub → Final is two steps.** You must call `pm_getPaymasterStubData` first to learn the USDC cost, then sign a permit for that amount, then call `pm_getPaymasterData` with the permit. You can't skip the stub because you need the cost before you can sign the permit.
+**Stub → Final is two steps.** Call `pm_getPaymasterStubData` first to learn the paymaster and USDC cost, sign a permit, prepend it to `callData` via `executeBatch`, then call `pm_getPaymasterData` for that exact final UserOp. Stub data is deliberately signed by a non-signer key: submitting it fails validation (`AA34`).
+
+**Servo checks you can pay before signing.** `pm_getPaymasterData` is rejected unless the account holds at least `maxTokenCost` USDC (`insufficient_token_balance`) and either already has that allowance to the paymaster or grants it inside the same UserOp (`insufficient_token_allowance`).
+
+**Gas fields are capped.** Quotes are refused (`max_fee_per_gas_too_high`, `gas_limit_exceeded`) when `maxFeePerGas` exceeds 10× the suggested value (hard ceiling 1 gwei) or a gas limit exceeds Servo's caps. The error includes the limit and current `gasPriceGuidance`. Always use the gas fields returned by `pm_getPaymasterData`; `preVerificationGas` is computed by Servo and caller values are ignored.
 
 **USDC has 6 decimals.** `maxTokenCostMicros: "50000"` = 0.050 USDC. Use `maxTokenCostMicros` for permit signing, `maxTokenCost` for display.
 

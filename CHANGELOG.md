@@ -10,6 +10,25 @@ Format:
 
 ## [Unreleased]
 
+### Changed
+
+- Signed quotes now set `allowAllBundlers = false`; the bundler submitter EOA must be on `ServoPaymaster`'s bundler allowlist.
+- `pm_getPaymasterData` rejects quotes whose gas limits or `maxFeePerGas` exceed configurable caps, and checks the sender's USDC balance and allowance (or an in-op permit/approve) before signing.
+- `pm_getPaymasterStubData` returns stub data signed by a non-signer key; it is for estimation only and never validates on-chain.
+- `eth_estimateUserOperationGas` always computes `preVerificationGas` server-side.
+- The bundler only admits UserOps sponsored by an allowed paymaster, within gas caps, with `maxFeePerGas` covering the current base fee.
+- `ServoPaymaster` now inherits Pimlico's unused-gas penalty recovery (requires contract redeploy).
+- Rate limiting identifies clients via the trusted-proxy hop of `X-Forwarded-For` (`TRUSTED_PROXY_HOPS`); `cf-connecting-ip` is only used with `TRUST_CF_CONNECTING_IP=true`.
+
+### Fixed
+
+- `/rpc` enforces a request body limit; metrics label unknown JSON-RPC methods as `<unknown>`, drop the per-IP sender-churn label, bound reason counters, and escape label values.
+- Senders whose ops revert the bundle or the paymaster `postOp` accrue bundler reputation failures.
+
+### Docs
+
+- Servo agent skill now prepends the USDC permit to `callData` via `executeBatch` instead of passing it as an ignored side parameter.
+
 ## [v0.3.4] - 2026-04-17
 
 ### Added

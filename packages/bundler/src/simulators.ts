@@ -9,6 +9,7 @@ import {
 } from "./entrypoint.js";
 import type {
   AdmissionSimulator,
+  BaseFeeReader,
   CallGasEstimator,
   GasSimulator,
   UserOperation,
@@ -140,5 +141,24 @@ export class ViemAdmissionSimulator implements AdmissionSimulator {
     }
 
     throw new Error("simulateValidation unexpectedly succeeded without revert");
+  }
+}
+
+export class ViemBaseFeeReader implements BaseFeeReader {
+  private readonly publicClient;
+
+  constructor(rpcUrl: string, chain?: Chain) {
+    this.publicClient = createPublicClient({
+      chain,
+      transport: http(rpcUrl),
+    });
+  }
+
+  async getBaseFeePerGas(): Promise<bigint> {
+    const block = await this.publicClient.getBlock();
+    if (block.baseFeePerGas === null) {
+      throw new Error("latest block has no baseFeePerGas");
+    }
+    return block.baseFeePerGas;
   }
 }

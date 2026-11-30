@@ -7,6 +7,7 @@ import {
   logEvent,
   makeJsonRpcError,
   makeJsonRpcResult,
+  parseBigIntWithFallback,
   parsePositiveIntegerWithFallback,
   PRIVATE_KEY_PATTERN,
   RPC_INTERNAL_ERROR,
@@ -14,8 +15,10 @@ import {
   RPC_METHOD_NOT_FOUND,
   RPC_PARSE_ERROR,
   RPC_RESOURCE_UNAVAILABLE,
+  SERVO_GAS_LIMIT_DEFAULTS,
   SERVO_SUPPORTED_ENTRY_POINTS,
   type HexString,
+  type ServoGasLimitCaps,
   type JsonRpcResponse,
 } from "@agent-paymaster/shared";
 import { serve } from "@hono/node-server";
@@ -46,10 +49,21 @@ import {
   reasonCountersToRecord,
   recordAgeBucket,
 } from "./metrics.js";
-import { ViemAdmissionSimulator, ViemCallGasEstimator, ViemGasSimulator } from "./simulators.js";
-import { type BundlerSubmitterHealth, BundlerSubmitter } from "./submitter.js";
+import {
+  ViemAdmissionSimulator,
+  ViemBaseFeeReader,
+  ViemCallGasEstimator,
+  ViemGasSimulator,
+} from "./simulators.js";
+import {
+  BUNDLE_SUBMISSION_REVERTED_REASON,
+  type BundlerSubmitterHealth,
+  BundlerSubmitter,
+  POST_OP_REVERTED_REASON,
+} from "./submitter.js";
 import type {
   AdmissionSimulator,
+  BaseFeeReader,
   CallGasEstimator,
   ClaimedUserOperation,
   ClaimedUserOperations,
@@ -62,6 +76,7 @@ import type {
 export type { HexString } from "@agent-paymaster/shared";
 export type {
   AdmissionSimulator,
+  BaseFeeReader,
   CallGasEstimator,
   ClaimedUserOperation,
   ClaimedUserOperations,
@@ -76,6 +91,20 @@ const REPUTATION_BAN_FAILURES = 5;
 const DEFAULT_REPUTATION_WINDOW_MS = 5 * 60 * 1000;
 const DEFAULT_THROTTLE_WINDOW_MS = 10 * 1000;
 const DEFAULT_SUPPORTED_ENTRY_POINTS: HexString[] = [...SERVO_SUPPORTED_ENTRY_POINTS];
+
+/** Failures where the sender got the submitter or paymaster to pay for an op it did not pay for. */
+const PENALIZED_FAILURE_REASONS = new Set([
+  BUNDLE_SUBMISSION_REVERTED_REASON,
+  POST_OP_REVERTED_REASON,
+]);
+
+const ADMISSION_GAS_LIMIT_FIELDS = [
+  ["callGasLimit", "maxCallGasLimit"],
+  ["verificationGasLimit", "maxVerificationGasLimit"],
+  ["preVerificationGas", "maxPreVerificationGas"],
+  ["paymasterVerificationGasLimit", "maxPaymasterVerificationGasLimit"],
+  ["paymasterPostOpGasLimit", "maxPaymasterPostOpGasLimit"],
+] as const;
 
 export interface UserOperationLookupResult {
   userOperation: UserOperation;
@@ -256,6 +285,15 @@ interface BundlerConfigInput {
   callGasBufferPercent?: bigint;
   callGasHeuristicMultiplier?: bigint;
   admissionSimulator?: AdmissionSimulator;
+  /**
+   * Paymasters this bundler will submit for. When set, UserOps without paymasterAndData or for any
+   * other paymaster are rejected, so the submitter only ever fronts gas that ServoPaymaster repays.
+   */
+  allowedPaymasters?: string[];
+  gasLimitCaps?: Partial<ServoGasLimitCaps>;
+  minPriorityFeePerGas?: bigint;
+  /** When set, maxFeePerGas must cover the current base fee plus minPriorityFeePerGas. */
+  baseFeeReader?: BaseFeeReader;
 }
 
 interface BundlerConfig {
@@ -280,20 +318,10 @@ interface BundlerConfig {
   callGasBufferPercent: bigint;
   callGasHeuristicMultiplier: bigint;
   maxFinalizedOperations: number;
+  allowedPaymasters: string[] | null;
+  gasLimitCaps: ServoGasLimitCaps;
+  minPriorityFeePerGas: bigint;
 }
-
-const parseBigIntWithFallback = (value: string | undefined, fallback: bigint): bigint => {
-  if (value === undefined) {
-    return fallback;
-  }
-
-  try {
-    const parsed = BigInt(value);
-    return parsed >= 0n ? parsed : fallback;
-  } catch {
-    return fallback;
-  }
-};
 
 const resolveChainById = (chainId: number): Chain | undefined => {
   switch (chainId) {
@@ -306,7 +334,12 @@ const resolveChainById = (chainId: number): Chain | undefined => {
   }
 };
 
-export { ViemAdmissionSimulator, ViemCallGasEstimator, ViemGasSimulator } from "./simulators.js";
+export {
+  ViemAdmissionSimulator,
+  ViemBaseFeeReader,
+  ViemCallGasEstimator,
+  ViemGasSimulator,
+} from "./simulators.js";
 
 export class BundlerService {
   readonly config: BundlerConfig;
@@ -318,6 +351,7 @@ export class BundlerService {
   private readonly gasSimulator?: GasSimulator;
   private readonly callGasEstimator?: CallGasEstimator;
   private readonly admissionSimulator?: AdmissionSimulator;
+  private readonly baseFeeReader?: BaseFeeReader;
   private readonly simulationFailureReasons = new Map<string, number>();
   private readonly revertReasons = new Map<string, number>();
   private bundleSequence = 0;
@@ -352,11 +386,18 @@ export class BundlerService {
       callGasBufferPercent: config.callGasBufferPercent ?? 15n,
       callGasHeuristicMultiplier: config.callGasHeuristicMultiplier ?? 3n,
       maxFinalizedOperations: config.maxFinalizedOperations ?? 10_000,
+      allowedPaymasters:
+        config.allowedPaymasters === undefined
+          ? null
+          : config.allowedPaymasters.map((paymaster) => normalizeAddress(paymaster)),
+      gasLimitCaps: { ...SERVO_GAS_LIMIT_DEFAULTS, ...config.gasLimitCaps },
+      minPriorityFeePerGas: config.minPriorityFeePerGas ?? 0n,
     };
     this.reputation = new SenderReputationTracker(this.config, persistence);
     this.gasSimulator = config.gasSimulator;
     this.callGasEstimator = config.callGasEstimator;
     this.admissionSimulator = config.admissionSimulator;
+    this.baseFeeReader = config.baseFeeReader;
 
     this.persistence = persistence;
 
@@ -568,12 +609,10 @@ export class BundlerService {
 
     const taikoDataGas =
       userOperation.l1DataGas === undefined ? 0n : hexToBigInt(userOperation.l1DataGas);
+    // preVerificationGas is always computed here. It is charged without being metered, so a
+    // caller-chosen value must never flow back into a quote the paymaster signs.
     const preVerificationGas =
-      userOperation.preVerificationGas !== undefined
-        ? hexToBigInt(userOperation.preVerificationGas)
-        : this.config.basePreVerificationGas +
-          callDataBytes * this.config.perBytePreVerificationGas +
-          taikoDataGas * this.config.l1DataGasScalar;
+      this.minimumPreVerificationGas(callDataBytes) + taikoDataGas * this.config.l1DataGasScalar;
 
     const baseline: UserOperationGasEstimate = {
       callGasLimit: bigIntToHex(callGasLimit),
@@ -639,6 +678,109 @@ export class BundlerService {
     };
   }
 
+  private minimumPreVerificationGas(callDataBytes: bigint): bigint {
+    return (
+      this.config.basePreVerificationGas + callDataBytes * this.config.perBytePreVerificationGas
+    );
+  }
+
+  private assertPaymasterAllowed(userOperation: UserOperation): void {
+    const allowed = this.config.allowedPaymasters;
+    if (allowed === null) {
+      return;
+    }
+
+    const paymasterAndData = userOperation.paymasterAndData ?? "0x";
+    if (paymasterAndData === "0x") {
+      throw new BundlerRpcError(RPC_INVALID_PARAMS, "UserOperation must be sponsored by Servo", {
+        reason: "paymaster_required",
+      });
+    }
+
+    const paymaster = paymasterAndData.slice(0, 42).toLowerCase();
+    if (!allowed.includes(paymaster)) {
+      throw new BundlerRpcError(RPC_INVALID_PARAMS, "Paymaster is not accepted by this bundler", {
+        reason: "paymaster_not_allowed",
+        paymaster,
+      });
+    }
+  }
+
+  private assertGasLimitsAdmissible(userOperation: UserOperation): void {
+    for (const [field, capKey] of ADMISSION_GAS_LIMIT_FIELDS) {
+      const value = userOperation[field];
+      const limit = this.config.gasLimitCaps[capKey];
+      if (value !== undefined && hexToBigInt(value) > limit) {
+        throw new BundlerRpcError(RPC_INVALID_PARAMS, `${field} exceeds bundler cap`, {
+          reason: "gas_limit_exceeded",
+          field,
+          requested: value,
+          limit: bigIntToHex(limit),
+        });
+      }
+    }
+
+    const minimum = this.minimumPreVerificationGas(getBytesLength(userOperation.callData));
+    const preVerificationGas =
+      userOperation.preVerificationGas === undefined
+        ? 0n
+        : hexToBigInt(userOperation.preVerificationGas);
+    if (preVerificationGas < minimum) {
+      throw new BundlerRpcError(RPC_INVALID_PARAMS, "preVerificationGas is below bundler minimum", {
+        reason: "pre_verification_gas_too_low",
+        requested: bigIntToHex(preVerificationGas),
+        minimum: bigIntToHex(minimum),
+      });
+    }
+  }
+
+  private async assertGasFeesAdmissible(userOperation: UserOperation): Promise<void> {
+    const maxFeePerGas = hexToBigInt(userOperation.maxFeePerGas);
+    const maxPriorityFeePerGas = hexToBigInt(userOperation.maxPriorityFeePerGas);
+
+    if (maxPriorityFeePerGas > maxFeePerGas) {
+      throw new BundlerRpcError(
+        RPC_INVALID_PARAMS,
+        "maxPriorityFeePerGas must not exceed maxFeePerGas",
+        { reason: "gas_fee_invalid" },
+      );
+    }
+
+    if (maxPriorityFeePerGas < this.config.minPriorityFeePerGas) {
+      throw new BundlerRpcError(
+        RPC_INVALID_PARAMS,
+        "maxPriorityFeePerGas is below bundler minimum",
+        {
+          reason: "priority_fee_too_low",
+          minimum: bigIntToHex(this.config.minPriorityFeePerGas),
+        },
+      );
+    }
+
+    if (this.baseFeeReader === undefined) {
+      return;
+    }
+
+    let baseFeePerGas: bigint;
+    try {
+      baseFeePerGas = await this.baseFeeReader.getBaseFeePerGas();
+    } catch (error) {
+      throw new BundlerRpcError(RPC_RESOURCE_UNAVAILABLE, "Unable to read current base fee", {
+        reason: "base_fee_unavailable",
+        details: error instanceof Error ? error.message : undefined,
+      });
+    }
+
+    const floor = baseFeePerGas + this.config.minPriorityFeePerGas;
+    if (maxFeePerGas < floor) {
+      throw new BundlerRpcError(RPC_INVALID_PARAMS, "maxFeePerGas is below the current base fee", {
+        reason: "max_fee_below_base_fee",
+        requested: userOperation.maxFeePerGas,
+        minimum: bigIntToHex(floor),
+      });
+    }
+  }
+
   private async prepareUserOperationForAdmission(
     userOperation: UserOperation,
     entryPoint: HexString,
@@ -677,6 +819,10 @@ export class BundlerService {
       parsed.userOperation,
       parsed.entryPoint,
     );
+
+    this.assertPaymasterAllowed(preparedUserOperation);
+    this.assertGasLimitsAdmissible(preparedUserOperation);
+    await this.assertGasFeesAdmissible(preparedUserOperation);
 
     this.reputation.ensureCanSubmit(preparedUserOperation.sender);
     assertEntryPointSupported(parsed.entryPoint, this.config.entryPoints);
@@ -961,6 +1107,9 @@ export class BundlerService {
         this.revertReasons,
         operation.reason ?? submission.reason ?? submission.revertReason ?? "execution_reverted",
       );
+      if (operation.reason !== null && PENALIZED_FAILURE_REASONS.has(operation.reason)) {
+        this.reputation.recordDeterministicFailure(operation.userOperation.sender);
+      }
     }
 
     this.persistFinalizedOperation(operation);
@@ -1349,6 +1498,24 @@ if (process.env.NODE_ENV !== "test") {
   }
 
   const submissionEnabled = submitterPrivateKey !== undefined;
+  const allowedPaymasters = (
+    process.env.BUNDLER_ALLOWED_PAYMASTERS?.trim() ||
+    process.env.PAYMASTER_ADDRESS?.trim() ||
+    ""
+  )
+    .split(",")
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0);
+  for (const paymaster of allowedPaymasters) {
+    if (!ADDRESS_PATTERN.test(paymaster)) {
+      throw new Error("BUNDLER_ALLOWED_PAYMASTERS must be a comma-separated list of addresses");
+    }
+  }
+  if (submissionEnabled && allowedPaymasters.length === 0) {
+    throw new Error(
+      "BUNDLER_ALLOWED_PAYMASTERS (or PAYMASTER_ADDRESS) is required when BUNDLER_SUBMITTER_PRIVATE_KEY is set",
+    );
+  }
   const chainId = parsePositiveIntegerWithFallback(process.env.BUNDLER_CHAIN_ID, 167000);
   const chain = resolveChainById(chainId);
   const chainRpcUrl =
@@ -1373,6 +1540,27 @@ if (process.env.NODE_ENV !== "test") {
       admissionSimulator: submissionEnabled
         ? new ViemAdmissionSimulator(chainRpcUrl, chain)
         : undefined,
+      allowedPaymasters: submissionEnabled ? allowedPaymasters : undefined,
+      baseFeeReader: submissionEnabled ? new ViemBaseFeeReader(chainRpcUrl, chain) : undefined,
+      // Default matches the submitter's own 0.001 gwei tip, so EntryPoint compensation covers it.
+      minPriorityFeePerGas: parseBigIntWithFallback(
+        process.env.BUNDLER_MIN_PRIORITY_FEE_PER_GAS,
+        1_000_000n,
+      ),
+      gasLimitCaps: {
+        maxCallGasLimit: parseBigIntWithFallback(
+          process.env.BUNDLER_MAX_CALL_GAS_LIMIT,
+          SERVO_GAS_LIMIT_DEFAULTS.maxCallGasLimit,
+        ),
+        maxVerificationGasLimit: parseBigIntWithFallback(
+          process.env.BUNDLER_MAX_VERIFICATION_GAS_LIMIT,
+          SERVO_GAS_LIMIT_DEFAULTS.maxVerificationGasLimit,
+        ),
+        maxPreVerificationGas: parseBigIntWithFallback(
+          process.env.BUNDLER_MAX_PRE_VERIFICATION_GAS,
+          SERVO_GAS_LIMIT_DEFAULTS.maxPreVerificationGas,
+        ),
+      },
     },
     persistence,
   );
@@ -1396,6 +1584,7 @@ if (process.env.NODE_ENV !== "test") {
         ),
         txTimeoutMs: parsePositiveIntegerWithFallback(process.env.BUNDLER_TX_TIMEOUT_MS, 180_000),
         beneficiaryAddress: beneficiaryAddress as HexString | undefined,
+        allowlistPaymasters: allowedPaymasters as HexString[],
       })
     : {
         getHealth: () => ({

@@ -13,6 +13,7 @@ contract DeployAnvilFixture is Script {
         uint256 deployerPrivateKey = vm.envUint("DEPLOYER_PRIVATE_KEY");
         address deployer = vm.addr(deployerPrivateKey);
         address quoteSigner = vm.envAddress("QUOTE_SIGNER_ADDRESS");
+        address bundler = vm.envAddress("BUNDLER_ADDRESS");
         string memory outputPath = vm.envOr("FIXTURE_OUTPUT_PATH", string("/tmp/servo-anvil-fixture.json"));
 
         vm.startBroadcast(deployerPrivateKey);
@@ -25,6 +26,11 @@ contract DeployAnvilFixture is Script {
 
         ServoPaymaster paymaster = new ServoPaymaster(address(entryPoint), deployer, deployer, signers);
         ServoAccountFactory factory = new ServoAccountFactory(entryPoint);
+
+        // Servo quotes are bound to allowlisted bundlers (allowAllBundlers = false).
+        address[] memory bundlers = new address[](1);
+        bundlers[0] = bundler;
+        paymaster.updateBundlerAllowlist(bundlers, true);
 
         // Fund the paymaster's EntryPoint deposit.
         entryPoint.depositTo{value: 2 ether}(address(paymaster));

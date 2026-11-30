@@ -17,13 +17,17 @@ import {
   isJsonRpcRequest,
   isObject,
   makeJsonRpcError,
+  parseBigIntWithFallback,
   parsePositiveIntegerWithFallback,
+  SERVO_GAS_LIMIT_DEFAULTS,
 } from "@agent-paymaster/shared";
-import { Hono } from "hono";
+import { getConnInfo } from "@hono/node-server/conninfo";
+import { type Context, Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 
 import { type BundlerClient, type DependencyHealth, HttpBundlerClient } from "./bundler-client.js";
 import { EntryPointMonitor, type DepositHealth } from "./entrypoint-monitor.js";
-import { MetricsRegistry } from "./metrics.js";
+import { escapePrometheusLabelValue, MetricsRegistry } from "./metrics.js";
 import { openApiDocument } from "./openapi.js";
 import { RpcGasPriceOracle } from "./gas-price-oracle.js";
 import {
@@ -44,8 +48,29 @@ import {
   type RateLimitResult,
   SenderChurnTracker,
 } from "./rate-limit.js";
+import { RpcTokenStateReader } from "./token-state.js";
 
 const USER_OPERATION_SUBMISSION_METHODS = new Set(["eth_sendUserOperation"]);
+
+/** JSON-RPC methods the gateway serves. Anything else is labelled "<unknown>" in metrics. */
+const KNOWN_RPC_METHODS = new Set([
+  "eth_chainId",
+  "eth_supportedEntryPoints",
+  "eth_estimateUserOperationGas",
+  "eth_sendUserOperation",
+  "eth_getUserOperationByHash",
+  "eth_getUserOperationReceipt",
+  "pm_supportedEntryPoints",
+  "pm_getCapabilities",
+  "pm_getPaymasterStubData",
+  "pm_getPaymasterData",
+]);
+
+const rpcMethodLabel = (method: string): string =>
+  KNOWN_RPC_METHODS.has(method) ? method : "<unknown>";
+
+const DEFAULT_RPC_MAX_BODY_BYTES = 128 * 1024;
+const MAX_CLIENT_ID_LENGTH = 64;
 
 /**
  * Detects validation errors thrown by input parsing and quote validation.
@@ -86,8 +111,20 @@ interface RateLimitConfig {
   expensiveMethodMaxRequestsPerWindow: number;
 }
 
+interface ClientIpConfig {
+  /**
+   * Number of reverse proxies in front of the API that append to X-Forwarded-For. The client IP is
+   * the entry added by the outermost one, i.e. index `length - trustedProxyHops`. 0 ignores the header.
+   */
+  trustedProxyHops: number;
+  /** Only enable when every request is guaranteed to arrive through Cloudflare. */
+  trustCloudflareHeader: boolean;
+}
+
 interface ApiConfig {
   bundlerRpcUrl: string;
+  clientIp: ClientIpConfig;
+  rpcMaxBodyBytes: number;
   bundlerHealthUrl: string;
   requestTimeoutMs: number;
   rateLimit: RateLimitConfig;
@@ -190,8 +227,19 @@ const resolveConfig = (environment: NodeJS.ProcessEnv = process.env): ApiConfig 
   const lowThresholdRaw = environment.ENTRYPOINT_LOW_DEPOSIT_WEI?.trim();
   const criticalThresholdRaw = environment.ENTRYPOINT_CRITICAL_DEPOSIT_WEI?.trim();
 
+  const trustedProxyHops = Number.parseInt(environment.TRUSTED_PROXY_HOPS ?? "1", 10);
+
   return {
     bundlerRpcUrl,
+    clientIp: {
+      trustedProxyHops:
+        Number.isInteger(trustedProxyHops) && trustedProxyHops >= 0 ? trustedProxyHops : 1,
+      trustCloudflareHeader: environment.TRUST_CF_CONNECTING_IP?.trim().toLowerCase() === "true",
+    },
+    rpcMaxBodyBytes: parsePositiveIntegerWithFallback(
+      environment.RPC_MAX_BODY_BYTES,
+      DEFAULT_RPC_MAX_BODY_BYTES,
+    ),
     bundlerHealthUrl: environment.BUNDLER_HEALTH_URL ?? bundlerRpcUrl.replace(/\/rpc$/u, "/health"),
     requestTimeoutMs: parsePositiveIntegerWithFallback(environment.REQUEST_TIMEOUT_MS, 2_500),
     rateLimit: {
@@ -226,6 +274,28 @@ const resolveConfig = (environment: NodeJS.ProcessEnv = process.env): ApiConfig 
       accountFactoryAddress: parseOptionalAddress(environment.SERVO_ACCOUNT_FACTORY_ADDRESS),
       tokenAddresses,
       priceProvider,
+      maxFeePerGasWei: parseBigIntWithFallback(
+        environment.PAYMASTER_MAX_FEE_PER_GAS_WEI,
+        1_000_000_000n,
+      ),
+      maxFeeGuidanceMultiplier: parseBigIntWithFallback(
+        environment.PAYMASTER_MAX_FEE_GUIDANCE_MULTIPLIER,
+        10n,
+      ),
+      gasLimitCaps: {
+        maxCallGasLimit: parseBigIntWithFallback(
+          environment.PAYMASTER_MAX_CALL_GAS_LIMIT,
+          SERVO_GAS_LIMIT_DEFAULTS.maxCallGasLimit,
+        ),
+        maxVerificationGasLimit: parseBigIntWithFallback(
+          environment.PAYMASTER_MAX_VERIFICATION_GAS_LIMIT,
+          SERVO_GAS_LIMIT_DEFAULTS.maxVerificationGasLimit,
+        ),
+        maxPreVerificationGas: parseBigIntWithFallback(
+          environment.PAYMASTER_MAX_PRE_VERIFICATION_GAS,
+          SERVO_GAS_LIMIT_DEFAULTS.maxPreVerificationGas,
+        ),
+      },
     },
     taikoRpcUrl,
     entryPointLowThresholdWei: lowThresholdRaw ? BigInt(lowThresholdRaw) : undefined,
@@ -299,17 +369,43 @@ export const validateConfig = (environment: NodeJS.ProcessEnv = process.env): vo
   }
 };
 
-const getClientIdentifier = (headerValue: string | undefined): string | null => {
-  if (headerValue === undefined || headerValue.trim() === "") {
+const remoteAddress = (c: Context): string | null => {
+  try {
+    return getConnInfo(c).remote.address ?? null;
+  } catch {
+    // Not running on the Node adapter (e.g. app.request in tests).
     return null;
   }
+};
 
-  return (
-    headerValue
-      .split(",")
-      .map((segment) => segment.trim())
-      .find((segment) => segment.length > 0) ?? null
-  );
+/**
+ * Resolves the rate-limit identity of a request. Leftmost X-Forwarded-For entries are written by the
+ * client and are never trusted; only the hop appended by our own outermost proxy is.
+ */
+export const resolveClientIp = (c: Context, config: ClientIpConfig): string => {
+  const pick = (): string | null => {
+    if (config.trustCloudflareHeader) {
+      const cloudflare = c.req.header("cf-connecting-ip")?.trim();
+      if (cloudflare) {
+        return cloudflare;
+      }
+    }
+
+    if (config.trustedProxyHops > 0) {
+      const forwarded = (c.req.header("x-forwarded-for") ?? "")
+        .split(",")
+        .map((segment) => segment.trim())
+        .filter((segment) => segment.length > 0);
+      const index = forwarded.length - config.trustedProxyHops;
+      if (index >= 0) {
+        return forwarded[index];
+      }
+    }
+
+    return remoteAddress(c);
+  };
+
+  return (pick() ?? "anonymous").slice(0, MAX_CLIENT_ID_LENGTH);
 };
 
 const normalizeSender = (value: unknown): string | null =>
@@ -488,7 +584,7 @@ const formatPrometheusLabels = (labels: Record<string, string>): string => {
   }
 
   const serialized = entries
-    .map(([key, value]) => `${key}="${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`)
+    .map(([key, value]) => `${key}="${escapePrometheusLabelValue(value)}"`)
     .join(",");
   return `{${serialized}}`;
 };
@@ -672,6 +768,10 @@ const mergeConfig = (base: ApiConfig, override: Partial<ApiConfig> | undefined):
       ...base.rateLimit,
       ...(override.rateLimit ?? {}),
     },
+    clientIp: {
+      ...base.clientIp,
+      ...(override.clientIp ?? {}),
+    },
     paymaster: {
       ...base.paymaster,
       ...(override.paymaster ?? {}),
@@ -699,6 +799,9 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
       gasPriceOracle:
         mergedConfig.paymaster.gasPriceOracle ??
         new RpcGasPriceOracle({ rpcUrl: mergedConfig.taikoRpcUrl }),
+      tokenStateReader:
+        mergedConfig.paymaster.tokenStateReader ??
+        new RpcTokenStateReader({ rpcUrl: mergedConfig.taikoRpcUrl }),
     });
 
   const rateLimiter =
@@ -841,12 +944,28 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
 
   app.get("/openapi.json", (c) => c.json(openApiDocument));
 
+  const rpcBodyTooLarge = (c: Context): Response => {
+    metrics.recordRpc("<oversize>", "error");
+    return c.json(
+      makeJsonRpcError(null, RPC_INVALID_REQUEST, "Request body too large", {
+        maxBytes: mergedConfig.rpcMaxBodyBytes,
+      }),
+      413,
+    );
+  };
+
+  app.post("/rpc", bodyLimit({ maxSize: mergedConfig.rpcMaxBodyBytes, onError: rpcBodyTooLarge }));
+
   app.post("/rpc", async (c) => {
     let payload: unknown;
 
     try {
       payload = await c.req.json();
-    } catch {
+    } catch (error) {
+      // Streamed (chunked) bodies are cut off by bodyLimit mid-read; report that as 413 too.
+      if (error instanceof Error && error.name === "BodyLimitError") {
+        return rpcBodyTooLarge(c);
+      }
       const response = makeJsonRpcError(null, RPC_PARSE_ERROR, "Parse error");
       metrics.recordRpc("<parse>", "error");
       return c.json(response, 200);
@@ -864,21 +983,8 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
     }
 
     const sender = senderFromRpcPayload(payload);
-    const clientIp =
-      getClientIdentifier(c.req.header("x-forwarded-for")) ??
-      getClientIdentifier(c.req.header("cf-connecting-ip")) ??
-      "anonymous";
-
-    // Track sender churn telemetry
-    if (sender !== null) {
-      const churnCount = senderChurnTracker.record(clientIp, sender);
-      metrics.recordSenderChurn(clientIp, churnCount);
-    }
-
-    // Track expensive method pressure
-    if (EXPENSIVE_METHODS.has(payload.method)) {
-      metrics.recordExpensiveMethodRequest(payload.method);
-    }
+    const clientIp = resolveClientIp(c, mergedConfig.clientIp);
+    const methodLabel = rpcMethodLabel(payload.method);
 
     // Layered rate limit: IP + sender + global + method budgets
     const rateLimitResult =
@@ -896,11 +1002,19 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
         resetAt: rateLimitResult.resetAt,
       });
       metrics.recordRateLimit("/rpc", layer);
-      metrics.recordRpc(payload.method, "error");
+      metrics.recordRpc(methodLabel, "error");
 
       const result = c.json(response, 200);
       applyRateLimitHeaders(result, rateLimitResult);
       return result;
+    }
+
+    // Telemetry only for requests that passed rate limiting, so rejected floods cannot grow state.
+    if (sender !== null) {
+      metrics.recordSenderChurn(senderChurnTracker.record(clientIp, sender));
+    }
+    if (EXPENSIVE_METHODS.has(payload.method)) {
+      metrics.recordExpensiveMethodRequest(payload.method);
     }
 
     let rpcResponse: JsonRpcResponse;
@@ -933,7 +1047,7 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
       }
     } catch (error) {
       logEvent("error", "rpc.handler_failure", {
-        method: payload.method,
+        method: payload.method.slice(0, MAX_CLIENT_ID_LENGTH),
         error: error instanceof Error ? error.message : "rpc_handler_failure",
       });
 
@@ -949,13 +1063,13 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
         });
       }
 
-      metrics.recordRpc(payload.method, "error");
+      metrics.recordRpc(methodLabel, "error");
       const result = c.json(response, 200);
       applyRateLimitHeaders(result, rateLimitResult);
       return result;
     }
 
-    metrics.recordRpc(payload.method, isJsonRpcFailure(rpcResponse) ? "error" : "ok");
+    metrics.recordRpc(methodLabel, isJsonRpcFailure(rpcResponse) ? "error" : "ok");
 
     const result = c.json(rpcResponse, 200);
     applyRateLimitHeaders(result, rateLimitResult);

@@ -11,6 +11,9 @@ import {SingletonPaymasterV7} from "pimlico-singleton-paymaster/src/SingletonPay
 /// @notice Thin wrapper over Pimlico's audited SingletonPaymasterV7 that adds an ERC-20 sweep for the treasury.
 /// @dev The paymaster itself is the pooled treasury for Servo: the off-chain signer sets
 /// `treasury = address(this)` in every quote, and the admin uses `withdrawToken` to sweep accumulated USDC.
+/// Pimlico's `_expectedPenaltyGasCost` is intentionally inherited unchanged: EntryPoint v0.7 charges its
+/// 10% unused-execution-gas penalty to the paymaster deposit after `postOp` runs, and that hook is what
+/// recovers the penalty in tokens. Overriding it to zero leaves the deposit absorbing the penalty.
 /// @custom:security-contact security@agent-paymaster.dev
 contract ServoPaymaster is SingletonPaymasterV7 {
     using SafeERC20 for IERC20;
@@ -33,17 +36,5 @@ contract ServoPaymaster is SingletonPaymasterV7 {
         }
 
         IERC20(_token).safeTransfer(_to, _amount);
-    }
-
-    /// @notice Disables Pimlico's extra unused-gas penalty overlay for Servo-sponsored ops.
-    /// @dev EntryPoint still enforces its native unused-gas penalty. Servo intentionally bills only
-    /// actual gas cost plus the configured `postOpGas` buffer so token settlement stays predictable.
-    function _expectedPenaltyGasCost(uint256, uint256, uint128, uint256, uint256)
-        public
-        pure
-        override
-        returns (uint256)
-    {
-        return 0;
     }
 }

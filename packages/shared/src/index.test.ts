@@ -85,8 +85,8 @@ describe("encodeServoErc20PaymasterConfig", () => {
     const encoded = encodeServoErc20PaymasterConfig(baseCfg);
     const body = encoded.slice(2);
 
-    // Byte 0: modeByte = (1 << 1) | 1 = 0x03 (ERC20 mode, allowAllBundlers=true)
-    expect(body.slice(0, 2)).toBe("03");
+    // Byte 0: modeByte = (1 << 1) | 0 = 0x02 (ERC20 mode, bundler allowlist enforced)
+    expect(body.slice(0, 2)).toBe("02");
     // Byte 1: flags = 0x00 (no prefund, no recipient, no constantFee)
     expect(body.slice(2, 4)).toBe("00");
     // Bytes 2..8: validUntil (6 bytes = 12 hex chars) = 0x000000123456
@@ -107,10 +107,16 @@ describe("encodeServoErc20PaymasterConfig", () => {
     expect(body.slice(196, 236)).toBe("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
   });
 
-  it("sets allowAllBundlers=false via the mode byte when requested", () => {
-    const encoded = encodeServoErc20PaymasterConfig({ ...baseCfg, allowAllBundlers: false });
-    // (1 << 1) | 0 = 0x02
+  it("enforces the on-chain bundler allowlist by default", () => {
+    const encoded = encodeServoErc20PaymasterConfig(baseCfg);
+    // (1 << 1) | 0 = 0x02: any EOA other than an allowlisted bundler fails validation.
     expect(encoded.slice(2, 4)).toBe("02");
+  });
+
+  it("only opens the quote to any bundler when explicitly requested", () => {
+    const encoded = encodeServoErc20PaymasterConfig({ ...baseCfg, allowAllBundlers: true });
+    // (1 << 1) | 1 = 0x03
+    expect(encoded.slice(2, 4)).toBe("03");
   });
 
   it("rejects a zero exchange rate", () => {

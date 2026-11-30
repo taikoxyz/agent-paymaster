@@ -13,10 +13,22 @@
 
 ### Paymaster configuration
 
-`ServoPaymaster` has no on-chain guardrails: it trusts the off-chain quote signer to bound every
-field before signing. Servo's off-chain quote generator applies the 5% surcharge (baked into the
-signed `exchangeRate`), sets `validUntil = now + PAYMASTER_QUOTE_TTL_SECONDS` (default 90s), and
-uses the bundler's simulation-backed gas estimate for `postOpGas` and `paymasterValidationGasLimit`.
+`ServoPaymaster` has no on-chain guardrails beyond the bundler allowlist: it trusts the off-chain
+quote signer to bound every field before signing. Servo's off-chain quote generator applies the 5%
+surcharge (baked into the signed `exchangeRate`), sets `validUntil = now + PAYMASTER_QUOTE_TTL_SECONDS`
+(default 90s), caps gas limits and `maxFeePerGas`, checks the sender's USDC balance/allowance, and
+sets `allowAllBundlers = false`.
+
+**Go-live requirement:** the bundler submitter EOA must be allowlisted on the paymaster before quotes
+with `allowAllBundlers = false` are served, otherwise every op fails with `BundlerNotAllowed`:
+
+```
+cast send $PM "updateBundlerAllowlist(address[],bool)" "[$SUBMITTER]" true   # admin or manager (multisig)
+cast call $PM "isBundlerAllowed(address)(bool)" $SUBMITTER                    # must print true
+```
+
+The bundler also needs `BUNDLER_ALLOWED_PAYMASTERS` (or `PAYMASTER_ADDRESS`) set, and refuses to
+start with a submitter key but no allowed paymaster.
 
 Admin / manager roles:
 

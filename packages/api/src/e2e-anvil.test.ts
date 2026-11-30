@@ -40,6 +40,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import {
   BundlerService,
   ViemAdmissionSimulator,
+  ViemBaseFeeReader,
   ViemCallGasEstimator,
   ViemGasSimulator,
   type HexString,
@@ -158,7 +159,7 @@ const spawnAnvil = (): Promise<ChildProcess> =>
 const deployFixture = (): AnvilFixture => {
   try {
     execSync(
-      `DEPLOYER_PRIVATE_KEY=${DEPLOYER_PK} QUOTE_SIGNER_ADDRESS=${QUOTE_SIGNER_ADDR} FIXTURE_OUTPUT_PATH=${FIXTURE_PATH} forge script script/DeployAnvilFixture.s.sol --rpc-url ${ANVIL_RPC} --broadcast`,
+      `DEPLOYER_PRIVATE_KEY=${DEPLOYER_PK} QUOTE_SIGNER_ADDRESS=${QUOTE_SIGNER_ADDR} BUNDLER_ADDRESS=${privateKeyToAccount(SUBMITTER_PK).address} FIXTURE_OUTPUT_PATH=${FIXTURE_PATH} forge script script/DeployAnvilFixture.s.sol --rpc-url ${ANVIL_RPC} --broadcast`,
       { cwd: resolve(process.cwd(), "..", "paymaster-contracts"), stdio: "pipe", timeout: 60_000 },
     );
   } catch (error: unknown) {
@@ -271,6 +272,9 @@ describe.runIf(runE2E)("E2E: Anvil cold-start (single UserOp bootstrap)", () => 
       callGasEstimator: new ViemCallGasEstimator(ANVIL_RPC, anvilChain),
       admissionSimulator: new ViemAdmissionSimulator(ANVIL_RPC, anvilChain),
       paymasterVerificationGasLimit: 200_000n,
+      // Production admission rules: Servo-sponsored ops only, maxFeePerGas must cover base fee.
+      allowedPaymasters: [fixture.paymaster],
+      baseFeeReader: new ViemBaseFeeReader(ANVIL_RPC, anvilChain),
     });
     const bundlerClient = {
       async rpc(request: JsonRpcRequest): Promise<JsonRpcResponse> {
@@ -284,10 +288,14 @@ describe.runIf(runE2E)("E2E: Anvil cold-start (single UserOp bootstrap)", () => 
       bundlerClient,
       entryPointMonitor: null,
       config: {
+        // Gas guidance and sender token state must come from the local chain, not Taiko mainnet.
+        taikoRpcUrl: ANVIL_RPC,
         paymaster: {
           priceProvider: new StaticPriceProvider(USDC_PER_ETH_MICROS),
           quoteSignerPrivateKey: QUOTE_SIGNER_PK,
           paymasterAddress: fixture.paymaster,
+          // Anvil's ~1-2 gwei base fee is above Servo's 1 gwei mainnet ceiling.
+          maxFeePerGasWei: 100_000_000_000n,
           supportedEntryPoints: [fixture.entryPoint],
           tokenAddresses: {
             taikoMainnet: fixture.usdc,
@@ -305,6 +313,7 @@ describe.runIf(runE2E)("E2E: Anvil cold-start (single UserOp bootstrap)", () => 
       maxOperationsPerBundle: 1,
       maxInflightTransactions: 1,
       txTimeoutMs: 15_000,
+      allowlistPaymasters: [fixture.paymaster as HexString],
     });
     bundlerSubmitter.start();
   }, 180_000);
@@ -465,8 +474,8 @@ describe.runIf(runE2E)("E2E: Anvil cold-start (single UserOp bootstrap)", () => 
 
     expect(pm.isStub).toBe(false);
     expect(getAddress(pm.paymaster)).toBe(getAddress(fixture.paymaster));
-    // Inner paymasterData must start with Pimlico's ERC-20 mode + allowAllBundlers byte (0x03).
-    expect(pm.paymasterData.slice(2, 4)).toBe("03");
+    // Inner paymasterData must start with Pimlico's ERC-20 mode byte with the bundler allowlist on (0x02).
+    expect(pm.paymasterData.slice(2, 4)).toBe("02");
 
     // Sign the final cold-start UserOp.
     const apiVGL = BigInt(pm.verificationGasLimit);
