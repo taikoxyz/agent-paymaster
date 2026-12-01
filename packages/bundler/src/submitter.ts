@@ -1,6 +1,7 @@
 import {
   createPublicClient,
   createWalletClient,
+  decodeErrorResult,
   encodeFunctionData,
   http,
   isAddress,
@@ -77,6 +78,10 @@ interface BundlerSubmitterConfig {
   beneficiaryAddress?: HexString;
   /** Paymasters whose on-chain bundler allowlist must include the submitter. */
   allowlistPaymasters?: HexString[];
+  /** Delay before retrying an op whose handleOps reverts in the postOp simulation. */
+  simulationRevertRetryDelayMs?: number;
+  /** Simulation reverts after which such an op is failed instead of retried. */
+  maxSimulationRevertAttempts?: number;
   client?: SubmissionClient;
 }
 
@@ -105,6 +110,9 @@ export const POST_OP_REVERTED_REASON = "postop_reverted";
 
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
 const ALLOWLIST_CHECK_INTERVAL_MS = 60_000;
+const DEFAULT_SIMULATION_REVERT_RETRY_DELAY_MS = 15_000;
+const DEFAULT_MAX_SIMULATION_REVERT_ATTEMPTS = 3;
+export const SIMULATION_REVERTED_REASON = "handleops_simulation_reverted";
 const DEFAULT_MAX_OPERATIONS_PER_BUNDLE = 1;
 const DEFAULT_MAX_INFLIGHT_TRANSACTIONS = 1;
 const DEFAULT_TX_TIMEOUT_MS = 180_000;
@@ -152,11 +160,30 @@ export const computeSimulationGasLimit = (userOperations: UserOperation[]): bigi
 
 /** handleOps itself reverted in simulation: an op problem, not a simulator outage. */
 export class SimulatedHandleOpsRevertedError extends Error {
-  constructor() {
+  /** Index of the failing op from EntryPoint's FailedOp error, when the revert data decodes. */
+  readonly opIndex: number | undefined;
+
+  constructor(opIndex?: number) {
     super("handleOps reverted in eth_simulateV1");
     this.name = "SimulatedHandleOpsRevertedError";
+    this.opIndex = opIndex;
   }
 }
+
+const decodeFailedOpIndex = (returnData: HexString | undefined): number | undefined => {
+  if (returnData === undefined || returnData === "0x") {
+    return undefined;
+  }
+  try {
+    const decoded = decodeErrorResult({ abi: ENTRY_POINT_ABI, data: returnData });
+    if (decoded.errorName === "FailedOp" || decoded.errorName === "FailedOpWithRevert") {
+      return Number(decoded.args[0]);
+    }
+  } catch {
+    // Not an EntryPoint error we can attribute to a single op.
+  }
+  return undefined;
+};
 
 const SUBMISSION_PRIORITY_FEE_WEI = 1_000_000n;
 const SIMULATION_BALANCE_WEI = 10n ** 21n;
@@ -166,6 +193,7 @@ const PROBE_LOG_CODE = "0x60006000a000";
 interface SimulatedBlock {
   calls?: Array<{
     status: HexString;
+    returnData?: HexString;
     logs: Array<{ address: HexString; data: HexString; topics: HexString[] }>;
   }>;
 }
@@ -348,7 +376,7 @@ class ViemSubmissionClient implements SubmissionClient {
       throw new Error("eth_simulateV1 returned no call result");
     }
     if (call.status !== "0x1") {
-      throw new SimulatedHandleOpsRevertedError();
+      throw new SimulatedHandleOpsRevertedError(decodeFailedOpIndex(call.returnData));
     }
 
     return call.logs.map((log) => ({ address: log.address, data: log.data, topics: log.topics }));
@@ -398,6 +426,9 @@ export class BundlerSubmitter {
   private readonly maxInflightTransactions: number;
   private readonly txTimeoutMs: number;
   private readonly allowlistPaymasters: HexString[];
+  private readonly simulationRevertRetryDelayMs: number;
+  private readonly maxSimulationRevertAttempts: number;
+  private readonly simulationRevertAttempts = new Map<string, number>();
   private readonly processStartedAt = Date.now();
   private allowlistCheckedAt: number | null = null;
   private allowlistError: string | null = null;
@@ -442,6 +473,12 @@ export class BundlerSubmitter {
       config.maxInflightTransactions ?? DEFAULT_MAX_INFLIGHT_TRANSACTIONS;
     this.txTimeoutMs = config.txTimeoutMs ?? DEFAULT_TX_TIMEOUT_MS;
     this.allowlistPaymasters = config.allowlistPaymasters ?? [];
+    this.simulationRevertRetryDelayMs =
+      config.simulationRevertRetryDelayMs ?? DEFAULT_SIMULATION_REVERT_RETRY_DELAY_MS;
+    this.maxSimulationRevertAttempts = Math.max(
+      1,
+      config.maxSimulationRevertAttempts ?? DEFAULT_MAX_SIMULATION_REVERT_ATTEMPTS,
+    );
   }
 
   start(): void {
@@ -606,6 +643,39 @@ export class BundlerSubmitter {
     }
 
     this.syncSubmissionPause();
+  }
+
+  private handleSimulatedRevert(
+    claim: ClaimedUserOperations,
+    userOpHashes: string[],
+    opIndex: number | undefined,
+  ): void {
+    // Entries normally clear on success or finalization; cap the map if ops leave by other paths.
+    if (this.simulationRevertAttempts.size > 1_000) {
+      this.simulationRevertAttempts.clear();
+    }
+    const culprit = opIndex === undefined ? undefined : claim.userOperations[opIndex];
+    // Without an attributable index every op in the bundle is a suspect.
+    const suspects = culprit === undefined ? claim.userOperations : [culprit];
+    const suspectHashes = new Set(suspects.map((operation) => operation.hash));
+    this.service.releaseUserOperations(userOpHashes.filter((hash) => !suspectHashes.has(hash)));
+
+    for (const operation of suspects) {
+      const attempts = (this.simulationRevertAttempts.get(operation.hash) ?? 0) + 1;
+      if (attempts >= this.maxSimulationRevertAttempts) {
+        this.simulationRevertAttempts.delete(operation.hash);
+        this.service.markUserOperationFailed(operation.hash, SIMULATION_REVERTED_REASON);
+      } else {
+        this.simulationRevertAttempts.set(operation.hash, attempts);
+        this.service.deferUserOperation(operation.hash, this.simulationRevertRetryDelayMs);
+      }
+      logEvent("warn", "bundler.postop_simulation_reverted", {
+        entryPoint: claim.entryPoint,
+        userOpHash: operation.hash,
+        attempts,
+        finalized: attempts >= this.maxSimulationRevertAttempts,
+      });
+    }
   }
 
   private clearSimulationPause(): void {
@@ -894,17 +964,14 @@ export class BundlerSubmitter {
       );
     } catch (error) {
       const reason = extractBundlerErrorReason(error);
-      this.service.releaseUserOperations(userOpHashes);
       if (error instanceof SimulatedHandleOpsRevertedError) {
-        // The simulator works; these ops just fail in the simulated block. Hold them (they retry or
-        // fail normal validation once their quotes expire) without closing admission for everyone.
+        // The simulator works; the op fails in the simulated block. Don't close admission, and don't
+        // let it hold the head of the queue: defer the failing op with a bounded retry budget.
         this.lastError = reason;
-        logEvent("warn", "bundler.postop_simulation_reverted", {
-          entryPoint: claim.entryPoint,
-          userOpHashes,
-        });
+        this.handleSimulatedRevert(claim, userOpHashes, error.opIndex);
         return false;
       }
+      this.service.releaseUserOperations(userOpHashes);
       this.lastError = `postOp simulation unavailable: ${reason}`;
       this.simulationPauseReason = this.lastError;
       this.syncSubmissionPause();
@@ -932,6 +999,9 @@ export class BundlerSubmitter {
     }
 
     this.clearSimulationPause();
+    for (const hash of userOpHashes) {
+      this.simulationRevertAttempts.delete(hash);
+    }
 
     const unpaid = claim.userOperations.filter(
       (operation) => executions.get(operation.hash)?.postOpReverted === true,
