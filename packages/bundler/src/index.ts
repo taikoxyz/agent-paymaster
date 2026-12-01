@@ -152,6 +152,8 @@ interface StoredUserOperation {
   entryPoint: HexString;
   receivedAt: number;
   estimatedGasLimit: bigint | null;
+  /** Earliest time the op may be claimed again; set when the submitter defers it. */
+  notBefore: number | null;
   state: "pending" | "submitting" | "included" | "failed";
   bundleHash: string | null;
   submissionTxHash: HexString | null;
@@ -1206,13 +1208,18 @@ export class BundlerService {
       });
     }
 
-    if (this.isCircuitOpen()) {
+    const now = Date.now();
+    if (this.isCircuitOpen(now)) {
       this.holdPendingUserOperations("circuit_open");
       return null;
     }
 
     const candidates = [...this.userOperations.values()]
-      .filter((operation) => operation.state === "pending")
+      .filter(
+        (operation) =>
+          operation.state === "pending" &&
+          (operation.notBefore === null || operation.notBefore <= now),
+      )
       .sort((left, right) => left.receivedAt - right.receivedAt);
 
     if (candidates.length === 0) {
@@ -1270,6 +1277,21 @@ export class BundlerService {
       operation.submissionStartedAt = null;
       this.persistence?.markPendingOperationPending(userOpHash);
     }
+  }
+
+  /**
+   * Returns a claimed op to pending but keeps it unclaimable for `delayMs`, so a repeatedly failing op
+   * cannot occupy every submission slot ahead of healthy ops.
+   */
+  deferUserOperation(userOpHashInput: unknown, delayMs: number): void {
+    const userOpHash = parseHashField(userOpHashInput, "userOpHash");
+    const operation = this.userOperations.get(userOpHash);
+    if (!operation || operation.state !== "submitting") {
+      return;
+    }
+
+    this.releaseUserOperations([userOpHash]);
+    operation.notBefore = Date.now() + Math.max(0, delayMs);
   }
 
   recordUserOperationsSubmissionTxHash(
@@ -1525,6 +1547,7 @@ export class BundlerService {
       entryPoint,
       receivedAt,
       estimatedGasLimit: null,
+      notBefore: null,
       state,
       bundleHash: null,
       submissionTxHash,
@@ -1550,6 +1573,7 @@ export class BundlerService {
 
     operation.userOperation = userOperation;
     operation.receivedAt = receivedAt;
+    operation.notBefore = null;
     operation.state = "pending";
     operation.bundleHash = null;
     operation.submissionTxHash = null;

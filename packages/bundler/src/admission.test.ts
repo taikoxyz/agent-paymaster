@@ -303,6 +303,98 @@ describe("bundler reputation for unpaid operations", () => {
     ).resolves.toMatch(/^0x/);
   });
 
+  class PerSenderSimulatingClient extends ReceiptClient {
+    /** Senders whose ops revert handleOps in simulation, and the hashes of healthy ops. */
+    reverting = new Set<string>();
+    healthy = new Map<string, HexString>();
+    revertIndex: number | undefined;
+
+    async simulateHandleOpsLogs(
+      _entryPoint: HexString,
+      operations: Array<{ sender: string }>,
+    ): Promise<UserOperationReceiptLog[]> {
+      const badIndex = operations.findIndex((operation) =>
+        this.reverting.has(operation.sender.toLowerCase()),
+      );
+      if (badIndex !== -1) {
+        throw new SimulatedHandleOpsRevertedError(this.revertIndex ?? badIndex);
+      }
+      return operations.map((operation) =>
+        userOperationEventLog(this.healthy.get(operation.sender.toLowerCase()) as HexString, true),
+      );
+    }
+  }
+
+  const SENDER_B = "0x7777777777777777777777777777777777777777" as HexString;
+
+  it("lets a healthy op behind a simulation-reverting op reach submission", async () => {
+    const service = createService();
+    const client = new PerSenderSimulatingClient();
+    client.reverting.add(SENDER);
+    await service.sendUserOperation(op(), ENTRY_POINT); // older, reverts
+    const healthyHash = await service.sendUserOperation(op({ sender: SENDER_B }), ENTRY_POINT);
+    client.healthy.set(SENDER_B, healthyHash as HexString);
+    const submitter = new BundlerSubmitter(service, {
+      chainRpcUrl: "http://127.0.0.1:0",
+      privateKey: SUBMITTER_KEY,
+      client,
+      simulationRevertRetryDelayMs: 60_000,
+    });
+
+    await submitter.tick(); // claims the reverting op, defers it
+    await submitter.tick(); // the healthy op is next
+
+    expect(client.submitted).toBe(1);
+    expect(service.getPendingUserOperationsCount()).toBe(1); // only the deferred op remains
+  });
+
+  it("fails an op after a bounded number of simulation reverts", async () => {
+    const service = createService();
+    const client = new PerSenderSimulatingClient();
+    client.reverting.add(SENDER);
+    await service.sendUserOperation(op(), ENTRY_POINT);
+    const submitter = new BundlerSubmitter(service, {
+      chainRpcUrl: "http://127.0.0.1:0",
+      privateKey: SUBMITTER_KEY,
+      client,
+      simulationRevertRetryDelayMs: 0,
+      maxSimulationRevertAttempts: 2,
+    });
+
+    await submitter.tick();
+    expect(service.getPendingUserOperationsCount()).toBe(1);
+    await submitter.tick();
+
+    expect(service.getPendingUserOperationsCount()).toBe(0);
+    expect(service.getHealth().operationalMetrics.simulationFailureReasons).toEqual({
+      handleops_simulation_reverted: 1,
+    });
+  });
+
+  it("defers only the op EntryPoint attributes the revert to", async () => {
+    const service = createService();
+    const client = new PerSenderSimulatingClient();
+    client.reverting.add(SENDER_B);
+    client.revertIndex = 1;
+    await service.sendUserOperation(op(), ENTRY_POINT);
+    await service.sendUserOperation(op({ sender: SENDER_B }), ENTRY_POINT);
+    const submitter = new BundlerSubmitter(service, {
+      chainRpcUrl: "http://127.0.0.1:0",
+      privateKey: SUBMITTER_KEY,
+      client,
+      maxOperationsPerBundle: 2,
+      simulationRevertRetryDelayMs: 60_000,
+    });
+
+    await submitter.tick();
+
+    // The innocent op is immediately claimable again; the attributed one is deferred.
+    const claim = service.claimPendingUserOperations(2);
+    expect(claim?.userOperations.map((operation) => operation.userOperation.sender)).toEqual([
+      SENDER.toLowerCase(),
+    ]);
+  });
+
   it("charges the gas of a reverted bundle transaction to the circuit breaker", async () => {
     const service = createService({ circuitBreaker: { maxUnpaidOperations: 100 } });
     const client = new ReceiptClient();
