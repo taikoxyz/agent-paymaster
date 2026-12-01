@@ -525,12 +525,17 @@ contract ServoPaymasterTest is Test {
         _validate(userOp);
     }
 
+    function test_rejectsSettlementPolicyWithoutExchangeRateFloor() public {
+        vm.expectRevert(ServoPaymaster.InvalidSettlementPolicy.selector);
+        paymaster.setSettlementPolicy(address(usdc), 0);
+    }
+
     function test_onlyAdminCanUpdateSettlementPolicy() public {
         vm.prank(manager);
         vm.expectRevert(
             abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, manager, bytes32(0))
         );
-        paymaster.setSettlementPolicy(address(usdc), 0);
+        paymaster.setSettlementPolicy(address(usdc), 1);
     }
 
     function test_deploysWithConservativeDefaultLimits() public {

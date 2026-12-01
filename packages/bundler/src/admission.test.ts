@@ -11,7 +11,12 @@ import {
   type UserOperationReceiptLog,
 } from "./index.js";
 import { incrementReasonCounter, MAX_DISTINCT_REASONS, OVERFLOW_REASON } from "./metrics.js";
-import { BundlerSubmitter, type SubmissionClient, type SubmissionReceipt } from "./submitter.js";
+import {
+  BundlerSubmitter,
+  SimulatedHandleOpsRevertedError,
+  type SubmissionClient,
+  type SubmissionReceipt,
+} from "./submitter.js";
 
 const ENTRY_POINT = "0x0000000071727de22e5e9d8baf0edac6f37da032" as HexString;
 const SERVO_PAYMASTER = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" as HexString;
@@ -279,6 +284,24 @@ describe("bundler reputation for unpaid operations", () => {
       }
     }
   }
+
+  it("holds ops without pausing admission when handleOps reverts in simulation", async () => {
+    const service = createService();
+    const client = new SimulatingClient();
+    client.simulation = new SimulatedHandleOpsRevertedError();
+    await service.sendUserOperation(op(), ENTRY_POINT);
+
+    await submitterFor(service, client).tick();
+
+    expect(client.submitted).toBe(0);
+    expect(service.getPendingUserOperationsCount()).toBe(1);
+    await expect(
+      service.sendUserOperation(
+        op({ sender: "0x6666666666666666666666666666666666666666" }),
+        ENTRY_POINT,
+      ),
+    ).resolves.toMatch(/^0x/);
+  });
 
   it("charges the gas of a reverted bundle transaction to the circuit breaker", async () => {
     const service = createService({ circuitBreaker: { maxUnpaidOperations: 100 } });

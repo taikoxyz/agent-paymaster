@@ -44,6 +44,7 @@ contract ServoPaymaster is SingletonPaymasterV7 {
     error PaymasterModeForbidden(uint8 mode);
     error SponsorshipLimitExceeded(uint8 field, uint256 value, uint256 limit);
     error SettlementPolicyUnset();
+    error InvalidSettlementPolicy();
     error SettlementFlagsForbidden(uint8 flags);
     error SettlementTokenMismatch(address token);
     error SettlementTreasuryMismatch(address treasury);
@@ -112,7 +113,11 @@ contract ServoPaymaster is SingletonPaymasterV7 {
     }
 
     /// @notice Sets the settlement token and exchange-rate floor. Admin only.
+    /// @dev A configured token requires a non-zero floor; set the token to zero to disable sponsorship.
     function setSettlementPolicy(address _token, uint256 _minExchangeRate) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (_token != address(0) && _minExchangeRate == 0) {
+            revert InvalidSettlementPolicy();
+        }
         settlementToken = _token;
         minExchangeRate = _minExchangeRate;
         emit SettlementPolicyUpdated(_token, _minExchangeRate);

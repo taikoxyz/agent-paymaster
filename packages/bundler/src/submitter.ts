@@ -150,6 +150,19 @@ export const computeSimulationGasLimit = (userOperations: UserOperation[]): bigi
   return (totalGas * SIMULATION_GAS_MULTIPLIER_NUM) / SIMULATION_GAS_MULTIPLIER_DEN;
 };
 
+/** handleOps itself reverted in simulation: an op problem, not a simulator outage. */
+export class SimulatedHandleOpsRevertedError extends Error {
+  constructor() {
+    super("handleOps reverted in eth_simulateV1");
+    this.name = "SimulatedHandleOpsRevertedError";
+  }
+}
+
+const SUBMISSION_PRIORITY_FEE_WEI = 1_000_000n;
+const SIMULATION_BALANCE_WEI = 10n ** 21n;
+const PROBE_ADDRESS = "0x000000000000000000000000000000000000bEEF";
+const PROBE_LOG_CODE = "0x60006000a000";
+
 interface SimulatedBlock {
   calls?: Array<{
     status: HexString;
@@ -209,7 +222,7 @@ class ViemSubmissionClient implements SubmissionClient {
     gas?: bigint,
   ): Promise<{ request: unknown }> {
     const baseFee = await this.publicClient.getBlock().then((b) => b.baseFeePerGas ?? 10_000_000n);
-    const maxPriorityFeePerGas = 1_000_000n;
+    const maxPriorityFeePerGas = SUBMISSION_PRIORITY_FEE_WEI;
     const maxFeePerGas = baseFee * 2n + maxPriorityFeePerGas;
 
     return this.publicClient.simulateContract({
@@ -291,9 +304,13 @@ class ViemSubmissionClient implements SubmissionClient {
       functionName: "handleOps",
       args: [operations, beneficiary],
     });
-    // Pin the simulated block's base fee to the chain's current one so accounts cannot branch on the
-    // zero base fee some nodes use for simulated blocks.
+    // Make the simulated block look like a real one: current base fee, fee recipient and prevRandao,
+    // and the same fee fields the real submission uses, so tx.gasprice / block.basefee match. The
+    // submitter's balance is overridden only inside the simulation so a low balance cannot fail it.
+    // Still best-effort: an account can branch on fields we cannot pin (e.g. the timestamp) or on
+    // state that changes before inclusion; the circuit breaker is the backstop.
     const latest = await this.publicClient.getBlock();
+    const baseFeePerGas = latest.baseFeePerGas ?? 0n;
     const blocks = (await this.publicClient.request({
       method: "eth_simulateV1",
       params: [
@@ -301,11 +318,23 @@ class ViemSubmissionClient implements SubmissionClient {
           blockStateCalls: [
             {
               blockOverrides: {
-                ...(latest.baseFeePerGas !== null
-                  ? { baseFeePerGas: toHex(latest.baseFeePerGas) }
-                  : {}),
+                baseFeePerGas: toHex(baseFeePerGas),
+                feeRecipient: latest.miner,
+                ...(latest.mixHash ? { prevRandao: latest.mixHash } : {}),
               },
-              calls: [{ from: this.account.address, to: entryPoint, data, gas: toHex(gas) }],
+              stateOverrides: {
+                [this.account.address]: { balance: toHex(SIMULATION_BALANCE_WEI) },
+              },
+              calls: [
+                {
+                  from: this.account.address,
+                  to: entryPoint,
+                  data,
+                  gas: toHex(gas),
+                  maxFeePerGas: toHex(baseFeePerGas * 2n + SUBMISSION_PRIORITY_FEE_WEI),
+                  maxPriorityFeePerGas: toHex(SUBMISSION_PRIORITY_FEE_WEI),
+                },
+              ],
             },
           ],
           validation: false,
@@ -319,25 +348,33 @@ class ViemSubmissionClient implements SubmissionClient {
       throw new Error("eth_simulateV1 returned no call result");
     }
     if (call.status !== "0x1") {
-      throw new Error("handleOps reverted in eth_simulateV1");
+      throw new SimulatedHandleOpsRevertedError();
     }
 
     return call.logs.map((log) => ({ address: log.address, data: log.data, topics: log.topics }));
   }
 
   async probeSimulation(): Promise<void> {
+    // Calls a stub that emits one log (PUSH1 0 PUSH1 0 LOG0 STOP), so recovery requires the same thing
+    // the pre-submission gate needs: a successful call that returns logs.
     const blocks = (await this.publicClient.request({
       method: "eth_simulateV1",
       params: [
         {
-          blockStateCalls: [{ calls: [{ from: this.account.address, to: this.account.address }] }],
+          blockStateCalls: [
+            {
+              stateOverrides: { [PROBE_ADDRESS]: { code: PROBE_LOG_CODE } },
+              calls: [{ from: this.account.address, to: PROBE_ADDRESS }],
+            },
+          ],
           validation: false,
         },
         "latest",
       ],
     } as never)) as SimulatedBlock[];
-    if (blocks[0]?.calls?.[0] === undefined) {
-      throw new Error("eth_simulateV1 returned no call result");
+    const call = blocks[0]?.calls?.[0];
+    if (call === undefined || call.status !== "0x1" || call.logs.length === 0) {
+      throw new Error("eth_simulateV1 probe did not return logs");
     }
   }
 
@@ -858,6 +895,16 @@ export class BundlerSubmitter {
     } catch (error) {
       const reason = extractBundlerErrorReason(error);
       this.service.releaseUserOperations(userOpHashes);
+      if (error instanceof SimulatedHandleOpsRevertedError) {
+        // The simulator works; these ops just fail in the simulated block. Hold them (they retry or
+        // fail normal validation once their quotes expire) without closing admission for everyone.
+        this.lastError = reason;
+        logEvent("warn", "bundler.postop_simulation_reverted", {
+          entryPoint: claim.entryPoint,
+          userOpHashes,
+        });
+        return false;
+      }
       this.lastError = `postOp simulation unavailable: ${reason}`;
       this.simulationPauseReason = this.lastError;
       this.syncSubmissionPause();
