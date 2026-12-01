@@ -19,7 +19,8 @@ Format:
 - The bundler only admits UserOps sponsored by an allowed paymaster, within gas caps, with `maxFeePerGas` covering the current base fee.
 - `ServoPaymaster` now inherits Pimlico's unused-gas penalty recovery (requires contract redeploy).
 - Rate limiting identifies clients via the trusted-proxy hop of `X-Forwarded-For` (`TRUSTED_PROXY_HOPS`); `cf-connecting-ip` is only used with `TRUST_CF_CONNECTING_IP=true`.
-- `ServoPaymaster` enforces its sponsorship policy on-chain: ERC-20 mode only, `allowAllBundlers` off, and admin-set `sponsorshipLimits` on `maxFeePerGas` and gas limits. Requires deploying a new `ServoPaymaster` and updating `PAYMASTER_ADDRESS`.
+- `ServoPaymaster` enforces its sponsorship and settlement policy on-chain: ERC-20 mode only, `allowAllBundlers` off, admin-set `sponsorshipLimits` on `maxFeePerGas` and outer/billed gas, and fixed settlement (configured token, treasury = paymaster, no constant-fee / recipient / prefund fields, `exchangeRate` ≥ `minExchangeRate`). Requires deploying a new `ServoPaymaster` with `SETTLEMENT_TOKEN_ADDRESS` / `MIN_EXCHANGE_RATE` and updating `PAYMASTER_ADDRESS`.
+- Reverted bundle transactions now count their gas toward the circuit breaker's cost threshold; admission stays paused on incomplete simulation logs and reopens via a simulator probe when the queue is empty; already-claimed ops are not broadcast once the breaker opens.
 - The bundler replays `handleOps` with `eth_simulateV1` before sending and drops ops whose paymaster `postOp` would revert (best-effort); it holds ops and pauses admission if the simulation cannot run.
 - A bundler circuit breaker closes admission and submission when included ops go unpaid (`BUNDLER_CIRCUIT_*`); admission also closes while the submitter is not allowlisted or the allowlist cannot be verified.
 - The API refuses to quote while gas guidance is unavailable, and `PaymasterService` requires a `tokenStateReader`.

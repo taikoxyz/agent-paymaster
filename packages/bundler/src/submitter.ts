@@ -51,6 +51,8 @@ export interface SubmissionClient {
     beneficiary: HexString,
     gas: bigint,
   ): Promise<UserOperationReceiptLog[]>;
+  /** Cheap eth_simulateV1 call used to detect that simulation works again with an empty queue. */
+  probeSimulation?(): Promise<void>;
 }
 
 export interface SubmissionReceipt {
@@ -59,6 +61,8 @@ export interface SubmissionReceipt {
   blockHash: HexString;
   status: "success" | "reverted";
   effectiveGasPrice?: bigint;
+  /** Gas used by the whole handleOps transaction; needed to cost reverted bundles. */
+  gasUsed?: bigint;
   logs: UserOperationReceiptLog[];
 }
 
@@ -233,6 +237,7 @@ class ViemSubmissionClient implements SubmissionClient {
         blockHash: receipt.blockHash,
         status: receipt.status,
         effectiveGasPrice: receipt.effectiveGasPrice,
+        gasUsed: receipt.gasUsed,
         logs: receipt.logs.map((log) => ({
           address: log.address,
           data: log.data,
@@ -318,6 +323,22 @@ class ViemSubmissionClient implements SubmissionClient {
     }
 
     return call.logs.map((log) => ({ address: log.address, data: log.data, topics: log.topics }));
+  }
+
+  async probeSimulation(): Promise<void> {
+    const blocks = (await this.publicClient.request({
+      method: "eth_simulateV1",
+      params: [
+        {
+          blockStateCalls: [{ calls: [{ from: this.account.address, to: this.account.address }] }],
+          validation: false,
+        },
+        "latest",
+      ],
+    } as never)) as SimulatedBlock[];
+    if (blocks[0]?.calls?.[0] === undefined) {
+      throw new Error("eth_simulateV1 returned no call result");
+    }
   }
 
   async isBundlerAllowed(paymaster: HexString, bundler: HexString): Promise<boolean> {
@@ -483,6 +504,7 @@ export class BundlerSubmitter {
 
     const claim = this.service.claimPendingUserOperations(this.maxOperationsPerBundle);
     if (!claim) {
+      await this.probeSimulationRecovery();
       return;
     }
 
@@ -547,6 +569,33 @@ export class BundlerSubmitter {
     }
 
     this.syncSubmissionPause();
+  }
+
+  private clearSimulationPause(): void {
+    if (this.simulationPauseReason !== null) {
+      this.simulationPauseReason = null;
+      this.syncSubmissionPause();
+    }
+  }
+
+  /**
+   * While admission is paused on the simulator, the queue may drain (held ops expire and fail normal
+   * validation), leaving nothing to retry through dropUnpaidOperations. Probe the simulator directly so
+   * a recovered RPC reopens admission without a restart.
+   */
+  private async probeSimulationRecovery(): Promise<void> {
+    const client = this.client;
+    if (this.simulationPauseReason === null || client.probeSimulation === undefined) {
+      return;
+    }
+
+    try {
+      await client.probeSimulation();
+      this.clearSimulationPause();
+      logEvent("info", "bundler.postop_simulation_recovered", {});
+    } catch (error) {
+      this.lastError = `postOp simulation unavailable: ${extractBundlerErrorReason(error)}`;
+    }
   }
 
   /** Admission stays closed while the submitter could not land or verify bundles. */
@@ -714,8 +763,9 @@ export class BundlerSubmitter {
 
       for (let index = 0; index < activeClaim.userOperations.length; index += 1) {
         if (
+          this.service.isCircuitOpen() ||
           uniqueTransactionCount(this.service.getSubmittingUserOperations()) >=
-          this.maxInflightTransactions
+            this.maxInflightTransactions
         ) {
           this.service.releaseUserOperations(
             activeClaim.userOperations.slice(index).map((operation) => operation.hash),
@@ -735,6 +785,13 @@ export class BundlerSubmitter {
     if (
       !(await this.dropUnpaidOperations(activeClaim, packedOperations, simulationGas, userOpHashes))
     ) {
+      return;
+    }
+
+    // A sibling bundle finalized earlier in this tick may have opened the breaker after these ops were
+    // claimed; never broadcast during cooldown.
+    if (this.service.isCircuitOpen()) {
+      this.service.releaseUserOperations(userOpHashes);
       return;
     }
 
@@ -812,22 +869,22 @@ export class BundlerSubmitter {
       return false;
     }
 
-    if (this.simulationPauseReason !== null) {
-      this.simulationPauseReason = null;
-      this.syncSubmissionPause();
-    }
-
     const executions = collectUserOperationExecutions(claim.entryPoint, logs);
     const missing = claim.userOperations.filter((operation) => !executions.has(operation.hash));
     if (missing.length > 0) {
-      // Likely a node/log-shape quirk rather than an attack: hold the ops instead of failing them.
+      // Likely a node/log-shape quirk rather than an attack: hold the ops instead of failing them,
+      // and keep admission closed since nothing can pass this gate until the node behaves.
       this.service.releaseUserOperations(userOpHashes);
       this.lastError = "postOp simulation returned no UserOperationEvent for some ops";
+      this.simulationPauseReason = this.lastError;
+      this.syncSubmissionPause();
       logEvent("warn", "bundler.postop_simulation_incomplete", {
         userOpHashes: missing.map((operation) => operation.hash),
       });
       return false;
     }
+
+    this.clearSimulationPause();
 
     const unpaid = claim.userOperations.filter(
       (operation) => executions.get(operation.hash)?.postOpReverted === true,
@@ -858,13 +915,18 @@ export class BundlerSubmitter {
       receipt.effectiveGasPrice === undefined ? "0x0" : toHex(receipt.effectiveGasPrice);
 
     if (receipt.status === "reverted") {
+      // The submitter paid for the reverted transaction; split its cost across the bundle so the
+      // circuit breaker's cost threshold sees the real loss.
+      const count = BigInt(operations.length);
+      const txGasUsed = receipt.gasUsed ?? 0n;
+      const txGasCost = txGasUsed * (receipt.effectiveGasPrice ?? 0n);
       for (const operation of operations) {
         this.service.finalizeUserOperation(operation.hash, {
           transactionHash,
           blockNumber: Number(receipt.blockNumber),
           blockHash: receipt.blockHash,
-          gasUsed: "0x0",
-          gasCost: "0x0",
+          gasUsed: toHex(txGasUsed / count),
+          gasCost: toHex(txGasCost / count),
           effectiveGasPrice,
           success: false,
           reason: BUNDLE_SUBMISSION_REVERTED_REASON,

@@ -217,12 +217,14 @@ describe("bundler reputation for unpaid operations", () => {
   const receipt = (
     status: "success" | "reverted",
     logs: UserOperationReceiptLog[],
+    cost: { gasUsed?: bigint; effectiveGasPrice?: bigint } = {},
   ): SubmissionReceipt => ({
     transactionHash: `0x${"bb".repeat(32)}`,
     blockNumber: 1n,
     blockHash: `0x${"cc".repeat(32)}`,
     status,
-    effectiveGasPrice: 1n,
+    effectiveGasPrice: cost.effectiveGasPrice ?? 1n,
+    gasUsed: cost.gasUsed,
     logs,
   });
 
@@ -270,7 +272,105 @@ describe("bundler reputation for unpaid operations", () => {
       }
       return this.simulation;
     }
+
+    async probeSimulation(): Promise<void> {
+      if (this.simulation instanceof Error) {
+        throw this.simulation;
+      }
+    }
   }
+
+  it("charges the gas of a reverted bundle transaction to the circuit breaker", async () => {
+    const service = createService({ circuitBreaker: { maxUnpaidOperations: 100 } });
+    const client = new ReceiptClient();
+    await service.sendUserOperation(op(), ENTRY_POINT);
+    // 1M gas at 2 gwei = 0.002 ETH, the default cost threshold.
+    client.receipt = receipt("reverted", [], {
+      gasUsed: 1_000_000n,
+      effectiveGasPrice: 2_000_000_000n,
+    });
+
+    await submitterFor(service, client).tick();
+
+    expect(service.getHealth().circuitBreaker.open).toBe(true);
+    expect(
+      await rejectionReason(
+        service.sendUserOperation(
+          op({ sender: "0x2222222222222222222222222222222222222222" }),
+          ENTRY_POINT,
+        ),
+      ),
+    ).toBe("circuit_open");
+  });
+
+  it("keeps admission paused when simulation recovers but returns incomplete logs", async () => {
+    const service = createService();
+    const client = new SimulatingClient();
+    client.simulation = new Error("rpc down");
+    await service.sendUserOperation(op(), ENTRY_POINT);
+    const submitter = submitterFor(service, client);
+    await submitter.tick();
+
+    client.simulation = []; // call succeeds, but no UserOperationEvent
+    await submitter.tick();
+
+    expect(client.submitted).toBe(0);
+    expect(
+      await rejectionReason(service.sendUserOperation(op({ nonce: "0x2" }), ENTRY_POINT)),
+    ).toBe("submission_paused");
+  });
+
+  it("reopens admission after simulator recovery even when the paused queue has drained", async () => {
+    const service = createService();
+    const client = new SimulatingClient();
+    client.simulation = new Error("rpc down");
+    const hash = await service.sendUserOperation(op(), ENTRY_POINT);
+    const submitter = submitterFor(service, client);
+    await submitter.tick();
+
+    // The held op expires and is finalized by ordinary validation; nothing is left to retry.
+    service.markUserOperationFailed(hash, "AA32 paymaster expired or not due");
+    client.simulation = [];
+    await submitter.tick();
+
+    await expect(
+      service.sendUserOperation(
+        op({ sender: "0x4444444444444444444444444444444444444444" }),
+        ENTRY_POINT,
+      ),
+    ).resolves.toMatch(/^0x/);
+  });
+
+  it("does not broadcast already-claimed ops once a sibling bundle opens the breaker", async () => {
+    class SplittingClient extends ReceiptClient {
+      async simulateHandleOps(_entryPoint: HexString, operations: unknown[]) {
+        if (operations.length > 1) {
+          throw new Error("bundle simulation failed");
+        }
+        return { request: {} };
+      }
+    }
+    const service = createService({ circuitBreaker: { maxUnpaidOperations: 1 } });
+    const client = new SplittingClient();
+    client.receipt = receipt("reverted", [], { gasUsed: 100_000n });
+    await service.sendUserOperation(op(), ENTRY_POINT);
+    await service.sendUserOperation(
+      op({ sender: "0x5555555555555555555555555555555555555555" }),
+      ENTRY_POINT,
+    );
+    const submitter = new BundlerSubmitter(service, {
+      chainRpcUrl: "http://127.0.0.1:0",
+      privateKey: SUBMITTER_KEY,
+      client,
+      maxOperationsPerBundle: 2,
+      maxInflightTransactions: 2,
+    });
+
+    await submitter.tick();
+
+    expect(client.submitted).toBe(1);
+    expect(service.getPendingUserOperationsCount()).toBe(1);
+  });
 
   const submitterFor = (service: BundlerService, client: SubmissionClient) =>
     new BundlerSubmitter(service, {

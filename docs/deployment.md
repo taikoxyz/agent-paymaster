@@ -41,6 +41,13 @@ The paymaster also enforces `sponsorshipLimits` on-chain (default: 1 gwei `maxFe
 1.5M verification gas, 300k `preVerificationGas`, 500k / 200k paymaster gas). Keep them at or above the
 API/bundler caps; the admin updates them with `setSponsorshipLimits`.
 
+It also requires a settlement policy: `setSettlementPolicy(USDC, minExchangeRate)` (the deploy script
+reads `SETTLEMENT_TOKEN_ADDRESS` and `MIN_EXCHANGE_RATE`). Until it is set, every quote is rejected. Keep
+`minExchangeRate` (USDC base units per 1 ETH) safely below the market rate, e.g. `1000000000` for
+1000 USDC/ETH, and lower it before ETH falls toward it, or valid quotes start failing.
+
+The currently deployed `0x15a5…3393` predates these on-chain policies; they apply only to the replacement.
+
 Admin / manager roles:
 
 | Role                 | Function                                                                        |

@@ -32,6 +32,9 @@ contract DeployAnvilFixture is Script {
         bundlers[0] = bundler;
         paymaster.updateBundlerAllowlist(bundlers, true);
 
+        // Quotes must settle in the fixture USDC; any positive exchange rate is fine locally.
+        paymaster.setSettlementPolicy(address(usdc), 1);
+
         // Anvil's ~1-2 gwei base fee exceeds the 1 gwei mainnet default; keep the default gas caps.
         paymaster.setSponsorshipLimits(
             ServoPaymaster.SponsorshipLimits({

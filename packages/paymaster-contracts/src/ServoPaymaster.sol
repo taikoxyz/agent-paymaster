@@ -19,8 +19,11 @@ import {SingletonPaymasterV7} from "pimlico-singleton-paymaster/src/SingletonPay
 /// recovers the penalty in tokens. Overriding it to zero leaves the deposit absorbing the penalty.
 ///
 /// The off-chain signer already bounds quotes, but a leaked signer key or an API bug must not be able to
-/// sign quotes that any EOA can submit, sponsor gas for free (verifying mode), or carry an unbounded gas
-/// budget. `getHash` runs during validation before the signature is checked, so the bounds are enforced there.
+/// sign quotes that any EOA can submit, sponsor gas for free (verifying mode or a near-zero exchange rate),
+/// redirect payment, or carry an unbounded gas budget. `getHash` runs during validation before the
+/// signature is checked, so the policy is enforced there. What remains signer-controlled: the exchange
+/// rate above `minExchangeRate`, the validity window (validation cannot read the clock), and which
+/// senders get quotes; every sponsored op still settles in the configured token to this contract.
 /// @custom:security-contact security@agent-paymaster.dev
 contract ServoPaymaster is SingletonPaymasterV7 {
     using SafeERC20 for IERC20;
@@ -40,8 +43,14 @@ contract ServoPaymaster is SingletonPaymasterV7 {
     error AllowAllBundlersForbidden();
     error PaymasterModeForbidden(uint8 mode);
     error SponsorshipLimitExceeded(uint8 field, uint256 value, uint256 limit);
+    error SettlementPolicyUnset();
+    error SettlementFlagsForbidden(uint8 flags);
+    error SettlementTokenMismatch(address token);
+    error SettlementTreasuryMismatch(address treasury);
+    error ExchangeRateBelowMinimum(uint256 exchangeRate, uint256 minimum);
 
     event SponsorshipLimitsUpdated(SponsorshipLimits limits);
+    event SettlementPolicyUpdated(address token, uint256 minExchangeRate);
 
     /// @dev Field ids reported by `SponsorshipLimitExceeded`.
     uint8 internal constant FIELD_MAX_FEE_PER_GAS = 0;
@@ -51,9 +60,26 @@ contract ServoPaymaster is SingletonPaymasterV7 {
     uint8 internal constant FIELD_PAYMASTER_VERIFICATION_GAS_LIMIT = 4;
     uint8 internal constant FIELD_PAYMASTER_POST_OP_GAS_LIMIT = 5;
 
+    uint8 internal constant FIELD_BILLED_POST_OP_GAS = 6;
+    uint8 internal constant FIELD_BILLED_PAYMASTER_VALIDATION_GAS = 7;
+
     uint8 internal constant SERVO_ERC20_MODE = 1;
 
+    /// @dev Byte offsets in paymasterAndData of the fixed ERC-20 config (Pimlico `_parseErc20Config`),
+    /// valid when the flags byte is zero (no constantFee / recipient / preFund fields).
+    uint256 internal constant FLAGS_OFFSET = UserOperationLib.PAYMASTER_DATA_OFFSET + 1; // 53
+    uint256 internal constant TOKEN_OFFSET = FLAGS_OFFSET + 1 + 6 + 6; // 66
+    uint256 internal constant POST_OP_GAS_OFFSET = TOKEN_OFFSET + 20; // 86
+    uint256 internal constant EXCHANGE_RATE_OFFSET = POST_OP_GAS_OFFSET + 16; // 102
+    uint256 internal constant VALIDATION_GAS_OFFSET = EXCHANGE_RATE_OFFSET + 32; // 134
+    uint256 internal constant TREASURY_OFFSET = VALIDATION_GAS_OFFSET + 16; // 150
+
     SponsorshipLimits public sponsorshipLimits;
+
+    /// @notice Token every quote must settle in. Unset (zero) rejects all quotes until configured.
+    address public settlementToken;
+    /// @notice Lowest accepted exchangeRate (token base units per 1 ETH) so quotes cannot be near-free.
+    uint256 public minExchangeRate;
 
     constructor(address _entryPoint, address _owner, address _manager, address[] memory _signers)
         SingletonPaymasterV7(_entryPoint, _owner, _manager, _signers)
@@ -83,6 +109,13 @@ contract ServoPaymaster is SingletonPaymasterV7 {
         }
 
         IERC20(_token).safeTransfer(_to, _amount);
+    }
+
+    /// @notice Sets the settlement token and exchange-rate floor. Admin only.
+    function setSettlementPolicy(address _token, uint256 _minExchangeRate) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        settlementToken = _token;
+        minExchangeRate = _minExchangeRate;
+        emit SettlementPolicyUpdated(_token, _minExchangeRate);
     }
 
     /// @notice Updates the on-chain sponsorship bounds. Admin only.
@@ -122,6 +155,49 @@ contract ServoPaymaster is SingletonPaymasterV7 {
         );
         _requireWithin(
             FIELD_PAYMASTER_POST_OP_GAS_LIMIT, _userOp.unpackPostOpGasLimit(), limits.maxPaymasterPostOpGasLimit
+        );
+
+        _enforceSettlementTerms(_userOp.paymasterAndData);
+    }
+
+    /// @dev Payment terms must not depend solely on the quote signer: fixed token, treasury = this contract,
+    /// no optional fee/recipient/prefund fields, an exchange-rate floor, and bounded billed gas.
+    function _enforceSettlementTerms(bytes calldata _paymasterAndData) internal view {
+        address token = settlementToken;
+        if (token == address(0)) {
+            revert SettlementPolicyUnset();
+        }
+
+        uint8 flags = uint8(_paymasterAndData[FLAGS_OFFSET]);
+        if (flags != 0) {
+            revert SettlementFlagsForbidden(flags);
+        }
+
+        address quotedToken = address(bytes20(_paymasterAndData[TOKEN_OFFSET:TOKEN_OFFSET + 20]));
+        if (quotedToken != token) {
+            revert SettlementTokenMismatch(quotedToken);
+        }
+
+        address treasury = address(bytes20(_paymasterAndData[TREASURY_OFFSET:TREASURY_OFFSET + 20]));
+        if (treasury != address(this)) {
+            revert SettlementTreasuryMismatch(treasury);
+        }
+
+        uint256 exchangeRate = uint256(bytes32(_paymasterAndData[EXCHANGE_RATE_OFFSET:EXCHANGE_RATE_OFFSET + 32]));
+        if (exchangeRate < minExchangeRate) {
+            revert ExchangeRateBelowMinimum(exchangeRate, minExchangeRate);
+        }
+
+        SponsorshipLimits memory limits = sponsorshipLimits;
+        _requireWithin(
+            FIELD_BILLED_POST_OP_GAS,
+            uint128(bytes16(_paymasterAndData[POST_OP_GAS_OFFSET:POST_OP_GAS_OFFSET + 16])),
+            limits.maxPaymasterPostOpGasLimit
+        );
+        _requireWithin(
+            FIELD_BILLED_PAYMASTER_VALIDATION_GAS,
+            uint128(bytes16(_paymasterAndData[VALIDATION_GAS_OFFSET:VALIDATION_GAS_OFFSET + 16])),
+            limits.maxPaymasterVerificationGasLimit
         );
     }
 

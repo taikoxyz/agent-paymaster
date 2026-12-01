@@ -72,6 +72,7 @@ contract ServoPaymasterTest is Test {
 
         // Generous limits for the generic fixtures; the policy tests below tighten them explicitly.
         paymaster.setSponsorshipLimits(_limits(100 gwei, 20_000_000));
+        paymaster.setSettlementPolicy(address(usdc), 1);
 
         // Give the sender USDC and a max approval to the paymaster.
         usdc.mint(sender, 100_000_000); // 100 USDC
@@ -440,6 +441,96 @@ contract ServoPaymasterTest is Test {
             )
         );
         _validate(userOp);
+    }
+
+    function _signedOp() internal view returns (PackedUserOperation memory) {
+        return _buildSignedUserOp(hex"1234", uint48(block.timestamp + 60), uint48(block.timestamp));
+    }
+
+    function _overwrite(bytes memory _data, uint256 _offset, bytes memory _value) internal pure {
+        for (uint256 i = 0; i < _value.length; i++) {
+            _data[_offset + i] = _value[i];
+        }
+    }
+
+    function test_rejectsQuotesUntilSettlementPolicyIsConfigured() public {
+        PackedUserOperation memory userOp = _signedOp();
+        paymaster.setSettlementPolicy(address(0), 0);
+
+        vm.expectRevert(ServoPaymaster.SettlementPolicyUnset.selector);
+        _validate(userOp);
+    }
+
+    function test_rejectsQuotesSettlingInAnotherToken() public {
+        PackedUserOperation memory userOp = _signedOp();
+        address otherToken = makeAddr("otherToken");
+        paymaster.setSettlementPolicy(otherToken, 1);
+
+        vm.expectRevert(abi.encodeWithSelector(ServoPaymaster.SettlementTokenMismatch.selector, address(usdc)));
+        _validate(userOp);
+    }
+
+    function test_rejectsQuotesPayingAnotherTreasury() public {
+        PackedUserOperation memory userOp = _signedOp();
+        address attacker = makeAddr("attacker");
+        _overwrite(userOp.paymasterAndData, 150, abi.encodePacked(attacker));
+
+        vm.expectRevert(abi.encodeWithSelector(ServoPaymaster.SettlementTreasuryMismatch.selector, attacker));
+        _validate(userOp);
+    }
+
+    function test_rejectsOptionalSettlementFields() public {
+        PackedUserOperation memory userOp = _signedOp();
+        // constantFee / recipient / preFund flags would let the signer redirect or alter payment. Build a
+        // well-formed recipient config (flag 0x02 + 20-byte recipient before the signature) so Pimlico parses it.
+        bytes memory pmd = userOp.paymasterAndData;
+        bytes memory head = new bytes(170);
+        bytes memory signature = new bytes(65);
+        for (uint256 i = 0; i < 170; i++) {
+            head[i] = pmd[i];
+        }
+        for (uint256 i = 0; i < 65; i++) {
+            signature[i] = pmd[170 + i];
+        }
+        head[53] = bytes1(0x02);
+        userOp.paymasterAndData = abi.encodePacked(head, makeAddr("recipient"), signature);
+
+        vm.expectRevert(abi.encodeWithSelector(ServoPaymaster.SettlementFlagsForbidden.selector, uint8(0x02)));
+        _validate(userOp);
+    }
+
+    function test_rejectsExchangeRateBelowFloor() public {
+        PackedUserOperation memory userOp = _signedOp();
+        paymaster.setSettlementPolicy(address(usdc), EXCHANGE_RATE + 1);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(ServoPaymaster.ExchangeRateBelowMinimum.selector, EXCHANGE_RATE, EXCHANGE_RATE + 1)
+        );
+        _validate(userOp);
+    }
+
+    function test_rejectsBilledPostOpGasAboveLimit() public {
+        PackedUserOperation memory userOp = _signedOp();
+        ServoPaymaster.SponsorshipLimits memory limits = _limits(100 gwei, 20_000_000);
+        limits.maxPaymasterPostOpGasLimit = uint32(POST_OP_GAS - 1);
+        // Keep the outer postOp gas limit within the cap so the billed (inner) field is what trips.
+        _overwrite(userOp.paymasterAndData, 36, abi.encodePacked(uint128(POST_OP_GAS - 1)));
+        paymaster.setSponsorshipLimits(limits);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ServoPaymaster.SponsorshipLimitExceeded.selector, uint8(6), uint256(POST_OP_GAS), POST_OP_GAS - 1
+            )
+        );
+        _validate(userOp);
+    }
+
+    function test_onlyAdminCanUpdateSettlementPolicy() public {
+        vm.prank(manager);
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, manager, bytes32(0))
+        );
+        paymaster.setSettlementPolicy(address(usdc), 0);
     }
 
     function test_deploysWithConservativeDefaultLimits() public {
