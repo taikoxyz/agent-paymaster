@@ -28,7 +28,25 @@ cast call $PM "isBundlerAllowed(address)(bool)" $SUBMITTER                    # 
 ```
 
 The bundler also needs `BUNDLER_ALLOWED_PAYMASTERS` (or `PAYMASTER_ADDRESS`) set, and refuses to
-start with a submitter key but no allowed paymaster.
+start with a submitter key but no allowed paymaster. Its chain RPC must support `eth_simulateV1`
+(used to drop ops whose `postOp` would revert); without it the submitter holds every op and admission
+pauses. The circuit breaker (`BUNDLER_CIRCUIT_*`) closes the bundler for everyone after repeated unpaid
+inclusions; alert on `circuit_opened` log events and on `/health` `circuitBreaker.open`.
+
+The on-chain policy and penalty-hook changes require deploying a new `ServoPaymaster`, funding its
+EntryPoint deposit, allowlisting the submitter, and updating `PAYMASTER_ADDRESS` /
+`BUNDLER_ALLOWED_PAYMASTERS`.
+
+The paymaster also enforces `sponsorshipLimits` on-chain (default: 1 gwei `maxFeePerGas`, 3M call gas,
+1.5M verification gas, 300k `preVerificationGas`, 500k / 200k paymaster gas). Keep them at or above the
+API/bundler caps; the admin updates them with `setSponsorshipLimits`.
+
+It also requires a settlement policy: `setSettlementPolicy(USDC, minExchangeRate)` (the deploy script
+reads `SETTLEMENT_TOKEN_ADDRESS` and `MIN_EXCHANGE_RATE`). Until it is set, every quote is rejected. Keep
+`minExchangeRate` (USDC base units per 1 ETH) safely below the market rate, e.g. `1000000000` for
+1000 USDC/ETH, and lower it before ETH falls toward it, or valid quotes start failing.
+
+The currently deployed `0x15a5…3393` predates these on-chain policies; they apply only to the replacement.
 
 Admin / manager roles:
 

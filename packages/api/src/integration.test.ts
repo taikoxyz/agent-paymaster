@@ -85,7 +85,14 @@ function createTestStack(options?: {
         paymasterAddress: TEST_PAYMASTER_ADDRESS,
         // Fixtures quote at 10 gwei; keep the hermetic stack off the public RPC.
         maxFeePerGasWei: 100_000_000_000n,
-        gasPriceOracle: { getGasPriceGuidance: async () => null },
+        gasPriceOracle: {
+          getGasPriceGuidance: async () => ({
+            baseFeePerGas: "0x1dcd6500" as const,
+            suggestedMaxFeePerGas: "0x3b9aca00" as const, // 1 gwei; 10x covers the 10 gwei fixtures
+            suggestedMaxPriorityFeePerGas: "0xf4240" as const,
+            fetchedAt: new Date(0).toISOString(),
+          }),
+        },
         tokenStateReader: {
           getTokenState: async () => ({ balance: 10n ** 18n, allowance: 10n ** 18n }),
         },

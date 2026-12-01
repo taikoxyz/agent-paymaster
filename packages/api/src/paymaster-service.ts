@@ -16,7 +16,6 @@ import {
   type JsonRpcRequest,
   isJsonRpcFailure,
   isObject,
-  logEvent,
 } from "@agent-paymaster/shared";
 import { concatHex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -150,8 +149,8 @@ interface PaymasterServiceConfig {
   /** When guidance is available, maxFeePerGas may be at most suggestedMaxFeePerGas × this multiplier. */
   maxFeeGuidanceMultiplier: bigint;
   gasLimitCaps: ServoGasLimitCaps;
-  /** Checks sender balance/allowance before signing a final quote. Required by createApp. */
-  tokenStateReader?: TokenStateReader;
+  /** Checks sender balance/allowance before signing a final quote. */
+  tokenStateReader: TokenStateReader;
 }
 
 export type PaymasterServiceConfigInput = Omit<
@@ -161,6 +160,7 @@ export type PaymasterServiceConfigInput = Omit<
   | "supportedEntryPoints"
   | "accountFactoryAddress"
   | "gasLimitCaps"
+  | "tokenStateReader"
 > & {
   supportedEntryPoints?: string[];
   accountFactoryAddress?: string;
@@ -239,6 +239,10 @@ export class PaymasterService {
       throw new Error("priceProvider is required");
     }
 
+    if (config.tokenStateReader === undefined) {
+      throw new Error("tokenStateReader is required");
+    }
+
     const normalizedTokenAddresses = normalizeOptionalTokenAddresses(tokenAddresses);
     const supportedEntryPoints = normalizeSupportedEntryPoints(config.supportedEntryPoints);
     if (Object.keys(normalizedTokenAddresses).length === 0) {
@@ -279,13 +283,6 @@ export class PaymasterService {
     };
 
     this.quoteSigner = privateKeyToAccount(this.config.quoteSignerPrivateKey);
-
-    if (this.config.tokenStateReader === undefined) {
-      logEvent("warn", "paymaster.sender_solvency_check_disabled", {
-        reason:
-          "no tokenStateReader configured; final quotes are signed without balance/allowance checks",
-      });
-    }
   }
 
   private getSupportedChains(): ChainConfig[] {
@@ -391,7 +388,13 @@ export class PaymasterService {
     }
 
     const suggested = guidance === null ? 0n : BigInt(guidance.suggestedMaxFeePerGas);
-    // A zero/missing suggestion would cap every fee at 0; fall back to the hard ceiling instead.
+    // With an oracle configured, missing or zero guidance must not silently loosen the cap to the
+    // hard ceiling (~50x normal on Taiko); refuse to quote until guidance is back.
+    if (this.config.gasPriceOracle !== undefined && suggested === 0n) {
+      throw new PaymasterRpcError(RPC_RESOURCE_UNAVAILABLE, "Gas price guidance is unavailable", {
+        reason: "gas_guidance_unavailable",
+      });
+    }
     const guidanceCap = suggested > 0n ? suggested * this.config.maxFeeGuidanceMultiplier : null;
     const cap =
       guidanceCap !== null && guidanceCap < this.config.maxFeePerGasWei
@@ -413,9 +416,10 @@ export class PaymasterService {
   }
 
   /**
-   * Refuses to sign a final quote unless the sender can pay `maxTokenCostMicros` in postOp: it must
-   * hold the tokens, and either already have the allowance or grant it inside this same UserOp.
-   * Without this, a sender with no USDC makes postOp revert and the paymaster deposit pays for the op.
+   * Refuses to sign a final quote unless, at quote time, the sender holds `maxTokenCostMicros` and either
+   * already has the allowance or grants it inside this same UserOp. This is a snapshot, not a guarantee:
+   * execution can still move funds or fail the permit. The bundler's pre-submission postOp simulation and
+   * circuit breaker are what stop such ops from being paid for by the deposit.
    */
   private async assertSenderCanPay(
     tokenAddress: string,
@@ -424,9 +428,6 @@ export class PaymasterService {
     maxTokenCostMicros: bigint,
   ): Promise<void> {
     const reader = this.config.tokenStateReader;
-    if (reader === undefined) {
-      return;
-    }
 
     let state: Awaited<ReturnType<TokenStateReader["getTokenState"]>>;
     try {

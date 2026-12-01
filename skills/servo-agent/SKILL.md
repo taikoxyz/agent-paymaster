@@ -418,7 +418,7 @@ All methods go to `POST https://api-production-cdfe.up.railway.app/rpc`
 
 **Servo checks you can pay before signing.** `pm_getPaymasterData` is rejected unless the account holds at least `maxTokenCost` USDC (`insufficient_token_balance`) and either already has that allowance to the paymaster or grants it inside the same UserOp (`insufficient_token_allowance`).
 
-**Gas fields are capped.** Quotes are refused (`max_fee_per_gas_too_high`, `gas_limit_exceeded`) when `maxFeePerGas` exceeds 10× the suggested value (hard ceiling 1 gwei) or a gas limit exceeds Servo's caps. The error includes the limit and current `gasPriceGuidance`. Always use the gas fields returned by `pm_getPaymasterData`; `preVerificationGas` is computed by Servo and caller values are ignored.
+**Gas fields are capped.** Quotes are refused (`max_fee_per_gas_too_high`, `gas_limit_exceeded`) when `maxFeePerGas` exceeds 10× the suggested value (hard ceiling 1 gwei) or a gas limit exceeds Servo's caps. The error includes the limit and current `gasPriceGuidance`. Always use the gas fields returned by `pm_getPaymasterData`; Servo computes `preVerificationGas` during estimation; submit exactly the values the quote returns.
 
 **USDC has 6 decimals.** `maxTokenCostMicros: "50000"` = 0.050 USDC. Use `maxTokenCostMicros` for permit signing, `maxTokenCost` for display.
 

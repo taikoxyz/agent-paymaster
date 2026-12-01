@@ -11,7 +11,12 @@ import {
   type UserOperationReceiptLog,
 } from "./index.js";
 import { incrementReasonCounter, MAX_DISTINCT_REASONS, OVERFLOW_REASON } from "./metrics.js";
-import { BundlerSubmitter, type SubmissionClient, type SubmissionReceipt } from "./submitter.js";
+import {
+  BundlerSubmitter,
+  SimulatedHandleOpsRevertedError,
+  type SubmissionClient,
+  type SubmissionReceipt,
+} from "./submitter.js";
 
 const ENTRY_POINT = "0x0000000071727de22e5e9d8baf0edac6f37da032" as HexString;
 const SERVO_PAYMASTER = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" as HexString;
@@ -217,12 +222,14 @@ describe("bundler reputation for unpaid operations", () => {
   const receipt = (
     status: "success" | "reverted",
     logs: UserOperationReceiptLog[],
+    cost: { gasUsed?: bigint; effectiveGasPrice?: bigint } = {},
   ): SubmissionReceipt => ({
     transactionHash: `0x${"bb".repeat(32)}`,
     blockNumber: 1n,
     blockHash: `0x${"cc".repeat(32)}`,
     status,
-    effectiveGasPrice: 1n,
+    effectiveGasPrice: cost.effectiveGasPrice ?? 1n,
+    gasUsed: cost.gasUsed,
     logs,
   });
 
@@ -261,6 +268,333 @@ describe("bundler reputation for unpaid operations", () => {
     ).toBe("sender_throttled");
   });
 
+  class SimulatingClient extends ReceiptClient {
+    simulation: UserOperationReceiptLog[] | Error = [];
+
+    async simulateHandleOpsLogs(): Promise<UserOperationReceiptLog[]> {
+      if (this.simulation instanceof Error) {
+        throw this.simulation;
+      }
+      return this.simulation;
+    }
+
+    async probeSimulation(): Promise<void> {
+      if (this.simulation instanceof Error) {
+        throw this.simulation;
+      }
+    }
+  }
+
+  it("holds ops without pausing admission when handleOps reverts in simulation", async () => {
+    const service = createService();
+    const client = new SimulatingClient();
+    client.simulation = new SimulatedHandleOpsRevertedError();
+    await service.sendUserOperation(op(), ENTRY_POINT);
+
+    await submitterFor(service, client).tick();
+
+    expect(client.submitted).toBe(0);
+    expect(service.getPendingUserOperationsCount()).toBe(1);
+    await expect(
+      service.sendUserOperation(
+        op({ sender: "0x6666666666666666666666666666666666666666" }),
+        ENTRY_POINT,
+      ),
+    ).resolves.toMatch(/^0x/);
+  });
+
+  class PerSenderSimulatingClient extends ReceiptClient {
+    /** Senders whose ops revert handleOps in simulation, and the hashes of healthy ops. */
+    reverting = new Set<string>();
+    healthy = new Map<string, HexString>();
+    revertIndex: number | undefined;
+
+    async simulateHandleOpsLogs(
+      _entryPoint: HexString,
+      operations: Array<{ sender: string }>,
+    ): Promise<UserOperationReceiptLog[]> {
+      const badIndex = operations.findIndex((operation) =>
+        this.reverting.has(operation.sender.toLowerCase()),
+      );
+      if (badIndex !== -1) {
+        throw new SimulatedHandleOpsRevertedError(this.revertIndex ?? badIndex);
+      }
+      return operations.map((operation) =>
+        userOperationEventLog(this.healthy.get(operation.sender.toLowerCase()) as HexString, true),
+      );
+    }
+  }
+
+  const SENDER_B = "0x7777777777777777777777777777777777777777" as HexString;
+
+  it("lets a healthy op behind a simulation-reverting op reach submission", async () => {
+    const service = createService();
+    const client = new PerSenderSimulatingClient();
+    client.reverting.add(SENDER);
+    await service.sendUserOperation(op(), ENTRY_POINT); // older, reverts
+    const healthyHash = await service.sendUserOperation(op({ sender: SENDER_B }), ENTRY_POINT);
+    client.healthy.set(SENDER_B, healthyHash as HexString);
+    const submitter = new BundlerSubmitter(service, {
+      chainRpcUrl: "http://127.0.0.1:0",
+      privateKey: SUBMITTER_KEY,
+      client,
+      simulationRevertRetryDelayMs: 60_000,
+    });
+
+    await submitter.tick(); // claims the reverting op, defers it
+    await submitter.tick(); // the healthy op is next
+
+    expect(client.submitted).toBe(1);
+    expect(service.getPendingUserOperationsCount()).toBe(1); // only the deferred op remains
+  });
+
+  it("fails an op after a bounded number of simulation reverts", async () => {
+    const service = createService();
+    const client = new PerSenderSimulatingClient();
+    client.reverting.add(SENDER);
+    await service.sendUserOperation(op(), ENTRY_POINT);
+    const submitter = new BundlerSubmitter(service, {
+      chainRpcUrl: "http://127.0.0.1:0",
+      privateKey: SUBMITTER_KEY,
+      client,
+      simulationRevertRetryDelayMs: 0,
+      maxSimulationRevertAttempts: 2,
+    });
+
+    await submitter.tick();
+    expect(service.getPendingUserOperationsCount()).toBe(1);
+    await submitter.tick();
+
+    expect(service.getPendingUserOperationsCount()).toBe(0);
+    expect(service.getHealth().operationalMetrics.simulationFailureReasons).toEqual({
+      handleops_simulation_reverted: 1,
+    });
+  });
+
+  it("defers only the op EntryPoint attributes the revert to", async () => {
+    const service = createService();
+    const client = new PerSenderSimulatingClient();
+    client.reverting.add(SENDER_B);
+    client.revertIndex = 1;
+    await service.sendUserOperation(op(), ENTRY_POINT);
+    await service.sendUserOperation(op({ sender: SENDER_B }), ENTRY_POINT);
+    const submitter = new BundlerSubmitter(service, {
+      chainRpcUrl: "http://127.0.0.1:0",
+      privateKey: SUBMITTER_KEY,
+      client,
+      maxOperationsPerBundle: 2,
+      simulationRevertRetryDelayMs: 60_000,
+    });
+
+    await submitter.tick();
+
+    // The innocent op is immediately claimable again; the attributed one is deferred.
+    const claim = service.claimPendingUserOperations(2);
+    expect(claim?.userOperations.map((operation) => operation.userOperation.sender)).toEqual([
+      SENDER.toLowerCase(),
+    ]);
+  });
+
+  it("charges the gas of a reverted bundle transaction to the circuit breaker", async () => {
+    const service = createService({ circuitBreaker: { maxUnpaidOperations: 100 } });
+    const client = new ReceiptClient();
+    await service.sendUserOperation(op(), ENTRY_POINT);
+    // 1M gas at 2 gwei = 0.002 ETH, the default cost threshold.
+    client.receipt = receipt("reverted", [], {
+      gasUsed: 1_000_000n,
+      effectiveGasPrice: 2_000_000_000n,
+    });
+
+    await submitterFor(service, client).tick();
+
+    expect(service.getHealth().circuitBreaker.open).toBe(true);
+    expect(
+      await rejectionReason(
+        service.sendUserOperation(
+          op({ sender: "0x2222222222222222222222222222222222222222" }),
+          ENTRY_POINT,
+        ),
+      ),
+    ).toBe("circuit_open");
+  });
+
+  it("keeps admission paused when simulation recovers but returns incomplete logs", async () => {
+    const service = createService();
+    const client = new SimulatingClient();
+    client.simulation = new Error("rpc down");
+    await service.sendUserOperation(op(), ENTRY_POINT);
+    const submitter = submitterFor(service, client);
+    await submitter.tick();
+
+    client.simulation = []; // call succeeds, but no UserOperationEvent
+    await submitter.tick();
+
+    expect(client.submitted).toBe(0);
+    expect(
+      await rejectionReason(service.sendUserOperation(op({ nonce: "0x2" }), ENTRY_POINT)),
+    ).toBe("submission_paused");
+  });
+
+  it("reopens admission after simulator recovery even when the paused queue has drained", async () => {
+    const service = createService();
+    const client = new SimulatingClient();
+    client.simulation = new Error("rpc down");
+    const hash = await service.sendUserOperation(op(), ENTRY_POINT);
+    const submitter = submitterFor(service, client);
+    await submitter.tick();
+
+    // The held op expires and is finalized by ordinary validation; nothing is left to retry.
+    service.markUserOperationFailed(hash, "AA32 paymaster expired or not due");
+    client.simulation = [];
+    await submitter.tick();
+
+    await expect(
+      service.sendUserOperation(
+        op({ sender: "0x4444444444444444444444444444444444444444" }),
+        ENTRY_POINT,
+      ),
+    ).resolves.toMatch(/^0x/);
+  });
+
+  it("does not broadcast already-claimed ops once a sibling bundle opens the breaker", async () => {
+    class SplittingClient extends ReceiptClient {
+      async simulateHandleOps(_entryPoint: HexString, operations: unknown[]) {
+        if (operations.length > 1) {
+          throw new Error("bundle simulation failed");
+        }
+        return { request: {} };
+      }
+    }
+    const service = createService({ circuitBreaker: { maxUnpaidOperations: 1 } });
+    const client = new SplittingClient();
+    client.receipt = receipt("reverted", [], { gasUsed: 100_000n });
+    await service.sendUserOperation(op(), ENTRY_POINT);
+    await service.sendUserOperation(
+      op({ sender: "0x5555555555555555555555555555555555555555" }),
+      ENTRY_POINT,
+    );
+    const submitter = new BundlerSubmitter(service, {
+      chainRpcUrl: "http://127.0.0.1:0",
+      privateKey: SUBMITTER_KEY,
+      client,
+      maxOperationsPerBundle: 2,
+      maxInflightTransactions: 2,
+    });
+
+    await submitter.tick();
+
+    expect(client.submitted).toBe(1);
+    expect(service.getPendingUserOperationsCount()).toBe(1);
+  });
+
+  const submitterFor = (service: BundlerService, client: SubmissionClient) =>
+    new BundlerSubmitter(service, {
+      chainRpcUrl: "http://127.0.0.1:0",
+      privateKey: SUBMITTER_KEY,
+      client,
+    });
+
+  it("drops ops whose simulated postOp reverts instead of submitting them", async () => {
+    const service = createService({ reputationThrottleFailures: 1 });
+    const client = new SimulatingClient();
+    const hash = (await service.sendUserOperation(op(), ENTRY_POINT)) as HexString;
+    client.simulation = [postOpRevertLog(hash), userOperationEventLog(hash, false)];
+
+    await submitterFor(service, client).tick();
+
+    expect(client.submitted).toBe(0);
+    expect(service.getHealth().operationalMetrics.simulationFailureReasons).toEqual({
+      postop_reverted: 1,
+    });
+    expect(
+      await rejectionReason(service.sendUserOperation(op({ nonce: "0x2" }), ENTRY_POINT)),
+    ).toBe("sender_throttled");
+  });
+
+  it("submits ops whose simulation shows the paymaster gets paid", async () => {
+    const service = createService();
+    const client = new SimulatingClient();
+    const hash = (await service.sendUserOperation(op(), ENTRY_POINT)) as HexString;
+    client.simulation = [userOperationEventLog(hash, true)];
+
+    await submitterFor(service, client).tick();
+
+    expect(client.submitted).toBe(1);
+  });
+
+  it("fails closed when the postOp simulation cannot run", async () => {
+    const service = createService();
+    const client = new SimulatingClient();
+    client.simulation = new Error("eth_simulateV1 not supported");
+    await service.sendUserOperation(op(), ENTRY_POINT);
+    const submitter = submitterFor(service, client);
+
+    await submitter.tick();
+
+    expect(client.submitted).toBe(0);
+    expect(service.getPendingUserOperationsCount()).toBe(1);
+    expect(submitter.getHealth().lastError).toContain("postOp simulation unavailable");
+  });
+
+  it("opens the circuit breaker after unpaid inclusions and closes it after cooldown", async () => {
+    const service = createService({
+      circuitBreaker: { maxUnpaidOperations: 1, cooldownMs: 20 },
+    });
+    const client = new ReceiptClient();
+    const hash = (await service.sendUserOperation(op(), ENTRY_POINT)) as HexString;
+    client.receipt = receipt("success", [
+      postOpRevertLog(hash),
+      userOperationEventLog(hash, false),
+    ]);
+    await submitterFor(service, client).tick();
+
+    const otherSender = op({ sender: "0x2222222222222222222222222222222222222222" });
+    expect(await rejectionReason(service.sendUserOperation(otherSender, ENTRY_POINT))).toBe(
+      "circuit_open",
+    );
+    expect(service.getHealth()).toMatchObject({
+      status: "degraded",
+      circuitBreaker: { open: true },
+    });
+    expect(service.claimPendingUserOperations(1)).toBeNull();
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await expect(service.sendUserOperation(otherSender, ENTRY_POINT)).resolves.toMatch(/^0x/);
+  });
+
+  it("closes admission while the postOp simulation is unavailable and reopens when it works", async () => {
+    const service = createService();
+    const client = new SimulatingClient();
+    client.simulation = new Error("eth_simulateV1 not supported");
+    const hash = (await service.sendUserOperation(op(), ENTRY_POINT)) as HexString;
+    const submitter = submitterFor(service, client);
+
+    await submitter.tick();
+    expect(
+      await rejectionReason(service.sendUserOperation(op({ nonce: "0x2" }), ENTRY_POINT)),
+    ).toBe("submission_paused");
+
+    // A working simulation on the next tick lands the held op and reopens admission.
+    client.simulation = [userOperationEventLog(hash, true)];
+    await submitter.tick();
+    expect(client.submitted).toBe(1);
+    await expect(service.sendUserOperation(op({ nonce: "0x2" }), ENTRY_POINT)).resolves.toMatch(
+      /^0x/,
+    );
+  });
+
+  it("holds ops when the simulation is missing their UserOperationEvent", async () => {
+    const service = createService();
+    const client = new SimulatingClient();
+    client.simulation = [];
+    await service.sendUserOperation(op(), ENTRY_POINT);
+
+    await submitterFor(service, client).tick();
+
+    expect(client.submitted).toBe(0);
+    expect(service.getPendingUserOperationsCount()).toBe(1);
+  });
+
   it("holds pending ops and reports degraded health while the submitter is not allowlisted", async () => {
     const client = new ReceiptClient();
     client.allowlisted = false;
@@ -279,6 +613,32 @@ describe("bundler reputation for unpaid operations", () => {
     expect(submitter.getHealth().lastError).toContain("bundler allowlist");
     expect(client.submitted).toBe(0);
     expect(service.getPendingUserOperationsCount()).toBe(1);
+    // Admission closes too, so new ops are not accepted only to expire.
+    expect(
+      await rejectionReason(service.sendUserOperation(op({ nonce: "0x2" }), ENTRY_POINT)),
+    ).toBe("submission_paused");
+  });
+
+  it("pauses when the allowlist cannot be verified", async () => {
+    class FailingAllowlistClient extends ReceiptClient {
+      async isBundlerAllowed(): Promise<boolean> {
+        throw new Error("rpc down");
+      }
+    }
+    const service = createService();
+    await service.sendUserOperation(op(), ENTRY_POINT);
+    const client = new FailingAllowlistClient();
+    const submitter = new BundlerSubmitter(service, {
+      chainRpcUrl: "http://127.0.0.1:0",
+      privateKey: SUBMITTER_KEY,
+      client,
+      allowlistPaymasters: [SERVO_PAYMASTER],
+    });
+
+    await submitter.tick();
+
+    expect(client.submitted).toBe(0);
+    expect(submitter.getHealth().lastError).toContain("allowlist check failed");
   });
 });
 

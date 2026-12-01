@@ -388,12 +388,26 @@ describe("callDataGrantsTokenAllowance", () => {
 });
 
 describe("gas guidance edge cases", () => {
-  it("falls back to the hard ceiling when guidance suggests zero", async () => {
-    const service = createService({
-      gasPriceOracle: { getGasPriceGuidance: async () => guidance(0n) },
-    });
-    await expect(
+  it.each([
+    ["zero", async () => guidance(0n)],
+    ["missing", async () => null],
+  ])("refuses to quote when configured guidance is %s", async (_label, getGasPriceGuidance) => {
+    const service = createService({ gasPriceOracle: { getGasPriceGuidance } });
+    const error = await rpcError(
       service.handleRpc("pm_getPaymasterData", [userOp(), ENTRY_POINT, "taikoMainnet"]),
-    ).resolves.toBeDefined();
+    );
+    expect(error.data).toMatchObject({ reason: "gas_guidance_unavailable" });
+  });
+
+  it("requires a token state reader", () => {
+    expect(
+      () =>
+        new PaymasterService(new StaticBundlerClient(), {
+          paymasterAddress: PAYMASTER,
+          quoteSignerPrivateKey: SIGNER_KEY,
+          tokenAddresses: { taikoMainnet: TOKEN },
+          priceProvider: new StaticPriceProvider(3_000_000_000n),
+        }),
+    ).toThrow("tokenStateReader is required");
   });
 });

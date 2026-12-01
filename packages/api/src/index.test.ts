@@ -204,7 +204,14 @@ const createTestApp = (
         quoteSignerPrivateKey: TEST_QUOTE_SIGNER_PRIVATE_KEY,
         paymasterAddress: TEST_PAYMASTER_ADDRESS,
         accountFactoryAddress: TEST_FACTORY_ADDRESS,
-        gasPriceOracle: { getGasPriceGuidance: async () => null },
+        gasPriceOracle: {
+          getGasPriceGuidance: async () => ({
+            baseFeePerGas: "0x80" as const,
+            suggestedMaxFeePerGas: "0x100" as const,
+            suggestedMaxPriorityFeePerGas: "0x10" as const,
+            fetchedAt: new Date(0).toISOString(),
+          }),
+        },
         tokenStateReader: FUNDED_SENDER,
         tokenAddresses: {
           taikoMainnet: TEST_TOKEN_ADDRESS,
