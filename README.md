@@ -91,9 +91,12 @@ Optional bundler tuning:
 - `BUNDLER_MAX_FINALIZED_OPERATIONS` defaults to `10000` and bounds retained finalized UserOp records.
 - `BUNDLER_ALLOWED_PAYMASTERS` (or `PAYMASTER_ADDRESS`) is required with a submitter key; ops for any other paymaster, or unsponsored ops, are rejected. The submitter EOA must be on `ServoPaymaster`'s bundler allowlist.
 - `BUNDLER_MIN_PRIORITY_FEE_PER_GAS` and `BUNDLER_MAX_*_GAS_LIMIT` / `BUNDLER_MAX_PRE_VERIFICATION_GAS` set admission fee floors and gas caps.
-- Before sending, the submitter replays `handleOps` with `eth_simulateV1` and drops ops whose paymaster `postOp` would revert. This is best-effort (state can change before inclusion), so `BUNDLER_CIRCUIT_*` pauses admission and submission if included ops still go unpaid.
+- Before sending, the submitter replays `handleOps` with `eth_simulateV1` and drops ops whose paymaster `postOp` would revert. This is best-effort (state can change before inclusion), so `BUNDLER_CIRCUIT_*` pauses admission and submission if included ops still go unpaid. Breaker state survives restarts (SQLite), a reverted bundle counts as one unpaid event, and every unpaid inclusion logs an error-level `bundler.unpaid_inclusion` and bumps `api_bundler_unpaid_inclusions_total`.
+- Ops Servo holds back (simulation pause, breaker cooldown, allowlist pause) whose quotes expire are finalized as `expired_while_held` and do not count against the sender's reputation.
 
 API hardening knobs: `PAYMASTER_MAX_FEE_PER_GAS_WEI` (default 1 gwei), `PAYMASTER_MAX_FEE_GUIDANCE_MULTIPLIER` (default 10), `PAYMASTER_MAX_*_GAS_LIMIT`, `TRUSTED_PROXY_HOPS` (default 1), `TRUST_CF_CONNECTING_IP` (default false) and `RPC_MAX_BODY_BYTES` (default 128 KiB).
+
+The API reads `ServoPaymaster`'s on-chain `sponsorshipLimits`, `settlementToken` and `minExchangeRate` (every `PAYMASTER_POLICY_REFRESH_MS`, default 30s) and refuses to quote while its caps exceed the on-chain limits or the signed exchange rate is below the floor. `/health` degrades when the headroom over `minExchangeRate` falls under `PAYMASTER_EXCHANGE_RATE_HEADROOM_ALERT_BPS` (default 20%).
 
 ## API
 

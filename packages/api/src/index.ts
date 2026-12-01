@@ -31,6 +31,12 @@ import { escapePrometheusLabelValue, MetricsRegistry } from "./metrics.js";
 import { openApiDocument } from "./openapi.js";
 import { RpcGasPriceOracle } from "./gas-price-oracle.js";
 import {
+  CachedPaymasterPolicySource,
+  DEFAULT_POLICY_REFRESH_INTERVAL_MS,
+  RpcPaymasterPolicyReader,
+} from "./paymaster-policy.js";
+import {
+  type PaymasterPolicyHealth,
   PaymasterRpcError,
   PaymasterService,
   type PaymasterServiceConfigInput,
@@ -132,6 +138,8 @@ interface ApiConfig {
   taikoRpcUrl?: string;
   entryPointLowThresholdWei?: bigint;
   entryPointCriticalThresholdWei?: bigint;
+  /** How often the API re-reads ServoPaymaster's on-chain policy. */
+  policyRefreshIntervalMs: number;
 }
 
 export interface CreateAppOptions {
@@ -282,6 +290,10 @@ const resolveConfig = (environment: NodeJS.ProcessEnv = process.env): ApiConfig 
         environment.PAYMASTER_MAX_FEE_GUIDANCE_MULTIPLIER,
         10n,
       ),
+      exchangeRateHeadroomAlertBps: parsePositiveIntegerWithFallback(
+        environment.PAYMASTER_EXCHANGE_RATE_HEADROOM_ALERT_BPS,
+        2_000,
+      ),
       gasLimitCaps: {
         maxCallGasLimit: parseBigIntWithFallback(
           environment.PAYMASTER_MAX_CALL_GAS_LIMIT,
@@ -300,6 +312,10 @@ const resolveConfig = (environment: NodeJS.ProcessEnv = process.env): ApiConfig 
     taikoRpcUrl,
     entryPointLowThresholdWei: lowThresholdRaw ? BigInt(lowThresholdRaw) : undefined,
     entryPointCriticalThresholdWei: criticalThresholdRaw ? BigInt(criticalThresholdRaw) : undefined,
+    policyRefreshIntervalMs: parsePositiveIntegerWithFallback(
+      environment.PAYMASTER_POLICY_REFRESH_MS,
+      DEFAULT_POLICY_REFRESH_INTERVAL_MS,
+    ),
   };
 };
 
@@ -513,11 +529,18 @@ interface RuntimeMonitoringSnapshot {
   quoteToSubmissionConversionRate: number;
   simulationFailureReasons: Record<string, number>;
   revertReasons: Record<string, number>;
+  unpaidInclusionsTotal: number;
+  unpaidGasCostWeiTotal: string | null;
+  circuitBreakerOpen: boolean | null;
+  circuitBreakerRecentUnpaidOperations: number | null;
+  paymasterPolicyStatus: PaymasterPolicyHealth["status"] | null;
+  exchangeRateHeadroomBps: number | null;
 }
 
 const extractRuntimeMonitoringSnapshot = (
   bundlerHealth: DependencyHealth,
   depositHealth: DepositHealth | undefined,
+  policyHealth: PaymasterPolicyHealth | undefined,
   successfulQuoteCount: number,
 ): RuntimeMonitoringSnapshot => {
   const details = asRecord(bundlerHealth.details);
@@ -526,6 +549,7 @@ const extractRuntimeMonitoringSnapshot = (
   const mempoolAgeMs = asRecord(details?.mempoolAgeMs);
   const mempoolAgeDistribution = asRecord(details?.mempoolAgeDistribution);
   const operationalMetrics = asRecord(details?.operationalMetrics);
+  const circuitBreaker = asRecord(details?.circuitBreaker);
 
   const pendingDepth =
     parseNonNegativeNumber(mempoolDepth?.pending) ??
@@ -574,6 +598,14 @@ const extractRuntimeMonitoringSnapshot = (
       successfulQuoteCount === 0 ? 0 : Number((acceptedTotal / successfulQuoteCount).toFixed(6)),
     simulationFailureReasons: parseNumericRecord(operationalMetrics?.simulationFailureReasons),
     revertReasons: parseNumericRecord(operationalMetrics?.revertReasons),
+    unpaidInclusionsTotal: parseNonNegativeNumber(operationalMetrics?.unpaidInclusionsTotal) ?? 0,
+    unpaidGasCostWeiTotal: parseUnsignedIntegerString(operationalMetrics?.unpaidGasCostWeiTotal),
+    circuitBreakerOpen: typeof circuitBreaker?.open === "boolean" ? circuitBreaker.open : null,
+    circuitBreakerRecentUnpaidOperations: parseNonNegativeNumber(
+      circuitBreaker?.recentUnpaidOperations,
+    ),
+    paymasterPolicyStatus: policyHealth?.status ?? null,
+    exchangeRateHeadroomBps: policyHealth?.headroomBps ?? null,
   };
 };
 
@@ -736,6 +768,64 @@ const renderRuntimeMonitoringPrometheus = (snapshot: RuntimeMonitoringSnapshot):
     snapshot.revertReasons,
   );
 
+  appendMetricBlock(
+    lines,
+    "api_bundler_unpaid_inclusions_total",
+    "Included user operations that left the paymaster or submitter unpaid since bundler start (alert on any increase)",
+    "counter",
+    [{ value: snapshot.unpaidInclusionsTotal }],
+  );
+
+  if (snapshot.unpaidGasCostWeiTotal !== null) {
+    appendMetricBlock(
+      lines,
+      "api_bundler_unpaid_gas_cost_wei_total",
+      "Gas cost in wei of unpaid inclusions since bundler start",
+      "counter",
+      [{ value: snapshot.unpaidGasCostWeiTotal }],
+    );
+  }
+
+  if (snapshot.circuitBreakerOpen !== null) {
+    appendMetricBlock(
+      lines,
+      "api_bundler_circuit_breaker_open",
+      "1 while the bundler's unpaid-inclusion circuit breaker blocks admission and submission",
+      "gauge",
+      [{ value: snapshot.circuitBreakerOpen ? 1 : 0 }],
+    );
+  }
+
+  if (snapshot.circuitBreakerRecentUnpaidOperations !== null) {
+    appendMetricBlock(
+      lines,
+      "api_bundler_circuit_breaker_recent_unpaid_operations",
+      "Unpaid inclusion events inside the breaker's current window",
+      "gauge",
+      [{ value: snapshot.circuitBreakerRecentUnpaidOperations }],
+    );
+  }
+
+  if (snapshot.paymasterPolicyStatus !== null) {
+    appendMetricBlock(
+      lines,
+      "api_paymaster_policy_status",
+      "1 for the current on-chain paymaster policy health status (ok when quotes can validate)",
+      "gauge",
+      [{ labels: { status: snapshot.paymasterPolicyStatus }, value: 1 }],
+    );
+  }
+
+  if (snapshot.exchangeRateHeadroomBps !== null) {
+    appendMetricBlock(
+      lines,
+      "api_paymaster_exchange_rate_headroom_bps",
+      "Signed exchange rate headroom over ServoPaymaster.minExchangeRate in basis points",
+      "gauge",
+      [{ value: snapshot.exchangeRateHeadroomBps }],
+    );
+  }
+
   if (lines.length === 0) {
     return "";
   }
@@ -802,6 +892,16 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
       tokenStateReader:
         mergedConfig.paymaster.tokenStateReader ??
         new RpcTokenStateReader({ rpcUrl: mergedConfig.taikoRpcUrl }),
+      policySource:
+        mergedConfig.paymaster.policySource !== undefined
+          ? mergedConfig.paymaster.policySource
+          : mergedConfig.paymaster.paymasterAddress
+            ? new CachedPaymasterPolicySource({
+                reader: new RpcPaymasterPolicyReader({ rpcUrl: mergedConfig.taikoRpcUrl }),
+                paymasterAddress: mergedConfig.paymaster.paymasterAddress,
+                refreshIntervalMs: mergedConfig.policyRefreshIntervalMs,
+              })
+            : null,
     });
 
   const rateLimiter =
@@ -886,37 +986,56 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
     Promise.all([
       bundlerClient.health(),
       entryPointMonitor?.checkDeposit() ?? Promise.resolve(undefined),
+      paymasterService.getPolicyHealth().catch(
+        (error: unknown): PaymasterPolicyHealth => ({
+          status: "unavailable",
+          alertHeadroomBps: 0,
+          error: error instanceof Error ? error.message : "policy_health_failed",
+        }),
+      ),
     ] as const);
 
-  app.get("/health", async (c) => {
-    const [bundlerHealth, depositHealth] = await fetchDependencyHealth();
+  const isDegraded = (
+    bundlerHealth: DependencyHealth,
+    depositHealth: DepositHealth | undefined,
+    policyHealth: PaymasterPolicyHealth | undefined,
+  ): boolean =>
+    bundlerHealth.status !== "ok" ||
+    depositHealth?.status === "critical" ||
+    (policyHealth !== undefined && policyHealth.status !== "ok");
 
-    const depositDegraded = depositHealth?.status === "critical";
-    const status = bundlerHealth.status !== "ok" || depositDegraded ? "degraded" : "ok";
+  const dependencySummary = (
+    bundlerHealth: DependencyHealth,
+    depositHealth: DepositHealth | undefined,
+    policyHealth: PaymasterPolicyHealth | undefined,
+  ) => ({
+    bundler: bundlerHealth,
+    ...(depositHealth !== undefined ? { entryPointDeposit: depositHealth } : {}),
+    ...(policyHealth !== undefined ? { paymasterPolicy: policyHealth } : {}),
+  });
+
+  app.get("/health", async (c) => {
+    const [bundlerHealth, depositHealth, policyHealth] = await fetchDependencyHealth();
+    const degraded = isDegraded(bundlerHealth, depositHealth, policyHealth);
+    if (policyHealth !== undefined && policyHealth.status !== "ok") {
+      logEvent("warn", "paymaster.policy_degraded", { ...policyHealth });
+    }
 
     return c.json({
       ...buildHealth("api"),
-      status,
-      dependencies: {
-        bundler: bundlerHealth,
-        ...(depositHealth !== undefined ? { entryPointDeposit: depositHealth } : {}),
-      },
+      status: degraded ? "degraded" : "ok",
+      dependencies: dependencySummary(bundlerHealth, depositHealth, policyHealth),
     });
   });
 
   app.get("/status", async (c) => {
-    const [bundlerHealth, depositHealth] = await fetchDependencyHealth();
-
-    const depositDegraded = depositHealth?.status === "critical";
-    const status = bundlerHealth.status !== "ok" || depositDegraded ? "degraded" : "ready";
+    const [bundlerHealth, depositHealth, policyHealth] = await fetchDependencyHealth();
+    const degraded = isDegraded(bundlerHealth, depositHealth, policyHealth);
 
     return c.json({
       service: "api",
-      status,
-      dependencies: {
-        bundler: bundlerHealth,
-        ...(depositHealth !== undefined ? { entryPointDeposit: depositHealth } : {}),
-      },
+      status: degraded ? "degraded" : "ready",
+      dependencies: dependencySummary(bundlerHealth, depositHealth, policyHealth),
       paymaster: paymasterService.getConfigSummary(),
       metrics: metrics.snapshot(),
       timestamp: new Date().toISOString(),
@@ -926,13 +1045,14 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
   app.get("/capabilities", async (c) => c.json(await paymasterService.getCapabilities()));
 
   app.get("/metrics", async (c) => {
-    const [bundlerHealth, depositHealth] = await fetchDependencyHealth();
+    const [bundlerHealth, depositHealth, policyHealth] = await fetchDependencyHealth();
     const successfulQuotes = metrics.getCounterSum("api_paymaster_quotes_total", {
       result: "ok",
     });
     const runtimeSnapshot = extractRuntimeMonitoringSnapshot(
       bundlerHealth,
       depositHealth,
+      policyHealth,
       successfulQuotes,
     );
 

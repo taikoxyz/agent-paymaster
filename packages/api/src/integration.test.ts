@@ -82,6 +82,7 @@ function createTestStack(options?: {
       paymaster: {
         priceProvider: new StaticPriceProvider(options?.usdcPerEthMicros ?? USDC_PER_ETH_MICROS),
         quoteSignerPrivateKey: TEST_QUOTE_SIGNER_PRIVATE_KEY,
+        policySource: null,
         paymasterAddress: TEST_PAYMASTER_ADDRESS,
         // Fixtures quote at 10 gwei; keep the hermetic stack off the public RPC.
         maxFeePerGasWei: 100_000_000_000n,

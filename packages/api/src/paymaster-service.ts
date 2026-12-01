@@ -34,6 +34,12 @@ import {
   parseQuoteInput,
   toBoundedNumber,
 } from "./paymaster-parsing.js";
+import {
+  findPolicyViolations,
+  type OnChainPaymasterPolicy,
+  type PaymasterPolicySource,
+  type PaymasterPolicyViolation,
+} from "./paymaster-policy.js";
 import type { PriceProvider } from "./price-provider.js";
 import type { TokenStateReader } from "./token-state.js";
 
@@ -100,6 +106,27 @@ export class PaymasterRpcError extends Error {
   }
 }
 
+export type PaymasterPolicyHealthStatus =
+  | "ok"
+  | "low_headroom"
+  | "below_minimum"
+  | "mismatch"
+  | "unavailable";
+
+/** How close quoting is to failing ServoPaymaster's on-chain validation policy. */
+export interface PaymasterPolicyHealth {
+  status: PaymasterPolicyHealthStatus;
+  settlementToken?: string;
+  /** Exchange rate the API would sign right now (market rate plus surcharge). */
+  exchangeRate?: string;
+  minExchangeRate?: string;
+  /** (exchangeRate - minExchangeRate) / minExchangeRate, in basis points. Negative below the floor. */
+  headroomBps?: number;
+  alertHeadroomBps: number;
+  violations?: PaymasterPolicyViolation[];
+  error?: string;
+}
+
 export interface PaymasterQuote {
   quoteId: string;
   chain: ChainName;
@@ -151,6 +178,10 @@ interface PaymasterServiceConfig {
   gasLimitCaps: ServoGasLimitCaps;
   /** Checks sender balance/allowance before signing a final quote. */
   tokenStateReader: TokenStateReader;
+  /** ServoPaymaster's on-chain policy. When set, quotes the contract would reject are refused. */
+  policySource?: PaymasterPolicySource;
+  /** /health degrades when the signed exchange rate is less than this far above the on-chain floor. */
+  exchangeRateHeadroomAlertBps: number;
 }
 
 export type PaymasterServiceConfigInput = Omit<
@@ -161,6 +192,7 @@ export type PaymasterServiceConfigInput = Omit<
   | "accountFactoryAddress"
   | "gasLimitCaps"
   | "tokenStateReader"
+  | "policySource"
 > & {
   supportedEntryPoints?: string[];
   accountFactoryAddress?: string;
@@ -169,6 +201,8 @@ export type PaymasterServiceConfigInput = Omit<
   gasPriceOracle?: GasPriceOracle;
   gasLimitCaps?: Partial<ServoGasLimitCaps>;
   tokenStateReader?: TokenStateReader;
+  /** `null` disables on-chain policy checks. */
+  policySource?: PaymasterPolicySource | null;
 };
 
 type QuoteMode = "final" | "stub";
@@ -180,6 +214,7 @@ const OPERATIONAL_DEFAULTS = {
   defaultPaymasterPostOpGasLimit: 80_000n,
   maxFeePerGasWei: 1_000_000_000n, // 1 gwei; Taiko base fee is typically ~0.01 gwei
   maxFeeGuidanceMultiplier: 10n,
+  exchangeRateHeadroomAlertBps: 2_000,
 } as const;
 
 const GAS_LIMIT_FIELDS = [
@@ -280,6 +315,11 @@ export class PaymasterService {
           : OPERATIONAL_DEFAULTS.maxFeeGuidanceMultiplier,
       gasLimitCaps: { ...SERVO_GAS_LIMIT_DEFAULTS, ...config.gasLimitCaps },
       tokenStateReader: config.tokenStateReader,
+      policySource: config.policySource ?? undefined,
+      exchangeRateHeadroomAlertBps: Math.max(
+        0,
+        config.exchangeRateHeadroomAlertBps ?? OPERATIONAL_DEFAULTS.exchangeRateHeadroomAlertBps,
+      ),
     };
 
     this.quoteSigner = privateKeyToAccount(this.config.quoteSignerPrivateKey);
@@ -354,6 +394,143 @@ export class PaymasterService {
     return this.config.gasPriceOracle
       ? await this.config.gasPriceOracle.getGasPriceGuidance().catch(() => null)
       : null;
+  }
+
+  /** Signed rate = market rate × (1 + surcharge), rounded up so the paymaster never under-collects. */
+  private applySurcharge(marketRate: bigint): bigint {
+    return (
+      (marketRate * (BPS_SCALE + BigInt(this.config.surchargeBps)) + (BPS_SCALE - 1n)) / BPS_SCALE
+    );
+  }
+
+  private policyViolations(
+    policy: OnChainPaymasterPolicy,
+    tokenAddress: string,
+  ): PaymasterPolicyViolation[] {
+    return findPolicyViolations(policy, {
+      tokenAddress,
+      maxFeePerGasWei: this.config.maxFeePerGasWei,
+      gasLimitCaps: this.config.gasLimitCaps,
+    });
+  }
+
+  /**
+   * Loads the on-chain policy and refuses to quote when the API's config would let it sign quotes the
+   * contract rejects. Returns null when no policy source is configured.
+   */
+  private async loadQuotablePolicy(tokenAddress: string): Promise<OnChainPaymasterPolicy | null> {
+    const source = this.config.policySource;
+    if (source === undefined) {
+      return null;
+    }
+
+    let policy: OnChainPaymasterPolicy;
+    try {
+      policy = await source.getPolicy();
+    } catch (error) {
+      throw new PaymasterRpcError(
+        RPC_RESOURCE_UNAVAILABLE,
+        "Unable to read the paymaster's on-chain policy",
+        {
+          reason: "paymaster_policy_unavailable",
+          detail: error instanceof Error ? error.message : undefined,
+        },
+      );
+    }
+
+    const violations = this.policyViolations(policy, tokenAddress);
+    if (violations.length > 0) {
+      throw new PaymasterRpcError(
+        RPC_RESOURCE_UNAVAILABLE,
+        "Servo's quoting config does not match the paymaster's on-chain policy",
+        { reason: "paymaster_policy_mismatch", violations },
+      );
+    }
+
+    return policy;
+  }
+
+  private assertExchangeRateAboveMinimum(
+    exchangeRate: bigint,
+    policy: OnChainPaymasterPolicy | null,
+  ): void {
+    if (policy === null || exchangeRate >= policy.minExchangeRate) {
+      return;
+    }
+
+    throw new PaymasterRpcError(
+      RPC_RESOURCE_UNAVAILABLE,
+      "Exchange rate is below the paymaster's on-chain minimum",
+      {
+        reason: "exchange_rate_below_minimum",
+        exchangeRate: exchangeRate.toString(),
+        minExchangeRate: policy.minExchangeRate.toString(),
+      },
+    );
+  }
+
+  /**
+   * Reports whether quoting is about to fail on-chain validation: config/limit mismatches, or a market
+   * exchange rate drifting toward `minExchangeRate`. Undefined when no policy source is configured.
+   */
+  async getPolicyHealth(): Promise<PaymasterPolicyHealth | undefined> {
+    const source = this.config.policySource;
+    if (source === undefined) {
+      return undefined;
+    }
+
+    const alertHeadroomBps = this.config.exchangeRateHeadroomAlertBps;
+    const chain = this.getSupportedChains()[0];
+    const tokenAddress = chain === undefined ? undefined : this.config.tokenAddresses[chain.name];
+    if (chain === undefined || tokenAddress === undefined) {
+      return { status: "unavailable", alertHeadroomBps, error: "no_supported_chain" };
+    }
+
+    let policy: OnChainPaymasterPolicy;
+    try {
+      policy = await source.getPolicy();
+    } catch (error) {
+      return {
+        status: "unavailable",
+        alertHeadroomBps,
+        error: error instanceof Error ? error.message : "policy_read_failed",
+      };
+    }
+
+    const base = {
+      settlementToken: policy.settlementToken,
+      minExchangeRate: policy.minExchangeRate.toString(),
+      alertHeadroomBps,
+    };
+    const violations = this.policyViolations(policy, tokenAddress);
+    if (violations.length > 0) {
+      return { status: "mismatch", ...base, violations };
+    }
+
+    let exchangeRate: bigint;
+    try {
+      exchangeRate = this.applySurcharge(
+        await this.config.priceProvider.getUsdcPerEthMicros(chain.name),
+      );
+    } catch (error) {
+      return {
+        status: "unavailable",
+        ...base,
+        error: error instanceof Error ? error.message : "price_unavailable",
+      };
+    }
+
+    // The contract requires a non-zero floor whenever a token is set; guard anyway.
+    const floor = policy.minExchangeRate > 0n ? policy.minExchangeRate : 1n;
+    const headroomBps = Number(((exchangeRate - floor) * BPS_SCALE) / floor);
+    const status: PaymasterPolicyHealthStatus =
+      exchangeRate < policy.minExchangeRate
+        ? "below_minimum"
+        : headroomBps < alertHeadroomBps
+          ? "low_headroom"
+          : "ok";
+
+    return { status, ...base, exchangeRate: exchangeRate.toString(), headroomBps };
   }
 
   private assertGasLimitsWithinCaps(gas: ReturnType<typeof parseGasEstimate>): void {
@@ -482,6 +659,8 @@ export class PaymasterService {
       throw new Error(`Chain ${parsed.chain.name} is not configured`);
     }
 
+    const policy = await this.loadQuotablePolicy(tokenAddress);
+
     // Normalize deployment fields to packed initCode before forwarding to the
     // bundler so v0.7 factory/factoryData callers don't become ambiguous when
     // we inject estimation defaults.
@@ -537,8 +716,8 @@ export class PaymasterService {
     // Pimlico's SingletonPaymasterV7 has no percentage-surcharge field; Servo bakes its margin into
     // the signed exchangeRate by multiplying the market rate by (1 + surchargeBps/10000). Ceiling
     // division ensures the paymaster never under-collects.
-    const exchangeRate =
-      (marketRate * (BPS_SCALE + BigInt(this.config.surchargeBps)) + (BPS_SCALE - 1n)) / BPS_SCALE;
+    const exchangeRate = this.applySurcharge(marketRate);
+    this.assertExchangeRateAboveMinimum(exchangeRate, policy);
 
     const maxTokenCostMicros = (estimatedGasWei * exchangeRate) / WEI_PER_ETH;
     const boundedMaxTokenCostMicros = maxTokenCostMicros > 0n ? maxTokenCostMicros : 1n;

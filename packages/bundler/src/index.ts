@@ -29,7 +29,12 @@ import { taiko, taikoHoodi } from "viem/chains";
 import { SenderReputationTracker } from "./reputation.js";
 
 import { buildCanonicalUserOpHash } from "./entrypoint.js";
-import { BundlerPersistenceStore } from "./persistence.js";
+import {
+  BundlerPersistenceStore,
+  type CircuitBreakerState,
+  type UnpaidInclusion,
+} from "./persistence.js";
+import { EXPIRED_WHILE_HELD_REASON, isQuoteExpired } from "./quote-validity.js";
 import {
   assertEntryPointSupported,
   BundlerRpcError,
@@ -160,6 +165,11 @@ interface StoredUserOperation {
   effectiveGasPrice: bigint | null;
   receiptLogs: UserOperationReceiptLog[] | null;
   finalizedAt: number | null;
+  /**
+   * Why Servo (not the sender) kept this op from being submitted, e.g. a simulator outage or breaker
+   * cooldown. A held op whose quote expires is finalized without a reputation penalty.
+   */
+  heldReason: string | null;
 }
 
 export interface BundlerMempoolDepth {
@@ -186,6 +196,10 @@ export interface BundlerOperationalMetrics {
   averageAcceptanceToInclusionMs: number;
   simulationFailureReasons: Record<string, number>;
   revertReasons: Record<string, number>;
+  /** Unpaid inclusion events since process start (a reverted bundle counts once). */
+  unpaidInclusionsTotal: number;
+  /** Summed gas cost in wei of those unpaid inclusions. */
+  unpaidGasCostWeiTotal: string;
 }
 
 export interface BundlerPersistence {
@@ -207,7 +221,12 @@ export interface BundlerPersistence {
     state: "pending" | "submitting";
     submissionTxHash: HexString | null;
     submissionStartedAt: number | null;
+    heldReason?: string | null;
   }>;
+  /** Optional so lightweight test doubles can omit Servo-side hold tracking. */
+  markPendingOperationHeld?(hash: string, reason: string): void;
+  saveCircuitBreakerState?(state: CircuitBreakerState): void;
+  loadCircuitBreakerState?(): CircuitBreakerState | null;
   saveFinalizedOperation(operation: {
     hash: string;
     entryPoint: HexString;
@@ -379,8 +398,10 @@ export class BundlerService {
   private readonly simulationFailureReasons = new Map<string, number>();
   private readonly revertReasons = new Map<string, number>();
   private bundleSequence = 0;
-  private readonly unpaidInclusions: Array<{ at: number; gasCost: bigint }> = [];
+  private unpaidInclusions: UnpaidInclusion[] = [];
   private circuitOpenUntil: number | null = null;
+  private unpaidInclusionsTotal = 0;
+  private unpaidGasCostWeiTotal = 0n;
   private submissionPauseReason: string | null = null;
   private userOpsAcceptedTotal = 0;
   private userOpsIncludedTotal = 0;
@@ -436,6 +457,7 @@ export class BundlerService {
 
   private loadFromPersistence(persistence: BundlerPersistence): void {
     persistence.deleteExpiredSenderReputations();
+    this.loadCircuitBreakerState(persistence);
 
     for (const entry of persistence.loadPendingOperations()) {
       const stored = this.createStoredOperation({
@@ -446,9 +468,15 @@ export class BundlerService {
         state: entry.state,
         submissionTxHash: entry.submissionTxHash,
         submissionStartedAt: entry.submissionStartedAt,
+        heldReason: entry.heldReason ?? null,
       });
       stored.estimatedGasLimit = this.getDeclaredGasLimit(entry.userOperation);
       this.userOperations.set(entry.hash, stored);
+    }
+
+    // Ops queued behind a breaker that is still cooling down are held by Servo, not their senders.
+    if (this.isCircuitOpen()) {
+      this.holdPendingUserOperations("circuit_open");
     }
 
     for (const entry of persistence.loadFinalizedOperations()) {
@@ -482,6 +510,38 @@ export class BundlerService {
     }
 
     this.enforceFinalizedRetention();
+  }
+
+  private loadCircuitBreakerState(persistence: BundlerPersistence): void {
+    const state = persistence.loadCircuitBreakerState?.();
+    if (state === undefined || state === null) {
+      return;
+    }
+
+    const now = Date.now();
+    this.circuitOpenUntil =
+      state.openUntil !== null && state.openUntil > now ? state.openUntil : null;
+    this.unpaidInclusions = state.unpaidInclusions.filter(
+      (entry) => now - entry.at <= this.config.circuitBreaker.windowMs,
+    );
+    if (this.circuitOpenUntil !== null) {
+      logEvent("warn", "bundler.circuit_restored_open", {
+        openUntil: new Date(this.circuitOpenUntil).toISOString(),
+      });
+    }
+  }
+
+  private persistCircuitBreakerState(): void {
+    this.persistence?.saveCircuitBreakerState?.({
+      openUntil: this.circuitOpenUntil,
+      unpaidInclusions: this.unpaidInclusions,
+    });
+  }
+
+  private recentUnpaidInclusions(now: number): UnpaidInclusion[] {
+    return this.unpaidInclusions.filter(
+      (entry) => now - entry.at <= this.config.circuitBreaker.windowMs,
+    );
   }
 
   getHealth() {
@@ -543,7 +603,10 @@ export class BundlerService {
       averageAcceptanceToInclusionMs: Number(averageAcceptanceToInclusionMs.toFixed(3)),
       simulationFailureReasons: reasonCountersToRecord(this.simulationFailureReasons),
       revertReasons: reasonCountersToRecord(this.revertReasons),
+      unpaidInclusionsTotal: this.unpaidInclusionsTotal,
+      unpaidGasCostWeiTotal: this.unpaidGasCostWeiTotal.toString(),
     };
+    const recentUnpaid = this.recentUnpaidInclusions(now);
 
     return {
       ...buildHealth("bundler"),
@@ -562,9 +625,10 @@ export class BundlerService {
         open: this.circuitOpenUntil !== null && this.circuitOpenUntil > now,
         openUntil:
           this.circuitOpenUntil === null ? null : new Date(this.circuitOpenUntil).toISOString(),
-        recentUnpaidOperations: this.unpaidInclusions.filter(
-          (entry) => now - entry.at <= this.config.circuitBreaker.windowMs,
-        ).length,
+        recentUnpaidOperations: recentUnpaid.length,
+        recentUnpaidGasCostWei: recentUnpaid
+          .reduce((sum, entry) => sum + entry.gasCost, 0n)
+          .toString(),
       },
       ...(this.getBlockedReason(now) !== null ? { status: "degraded" as const } : {}),
     };
@@ -853,6 +917,7 @@ export class BundlerService {
       return true;
     }
     this.circuitOpenUntil = null;
+    this.persistCircuitBreakerState();
     logEvent("info", "bundler.circuit_closed", {});
     return false;
   }
@@ -869,15 +934,40 @@ export class BundlerService {
     return this.submissionPauseReason === null ? null : "submission_paused";
   }
 
-  private recordUnpaidInclusion(gasCost: bigint, now = Date.now()): void {
-    const { windowMs, maxUnpaidOperations, maxUnpaidGasCostWei, cooldownMs } =
-      this.config.circuitBreaker;
-    this.unpaidInclusions.push({ at: now, gasCost });
-    while (this.unpaidInclusions.length > 0 && now - this.unpaidInclusions[0].at > windowMs) {
-      this.unpaidInclusions.shift();
+  /**
+   * Records an op that landed without paying the paymaster or the submitter. `key` groups the ops of one
+   * reverted bundle into a single event (its shares of the tx cost add up), so a reverted bundle of N ops
+   * cannot trip the count threshold on its own. Every call emits an error-level alert, so a leak that
+   * stays under the trip thresholds is still visible.
+   */
+  private recordUnpaidInclusion(
+    key: string,
+    gasCost: bigint,
+    context: { userOpHash: string; sender: string; reason: string; transactionHash: string | null },
+    now = Date.now(),
+  ): void {
+    const { maxUnpaidOperations, maxUnpaidGasCostWei, cooldownMs } = this.config.circuitBreaker;
+    this.unpaidInclusions = this.recentUnpaidInclusions(now);
+
+    const existing = this.unpaidInclusions.find((entry) => entry.key === key);
+    if (existing === undefined) {
+      this.unpaidInclusions.push({ key, at: now, gasCost });
+      this.unpaidInclusionsTotal += 1;
+    } else {
+      existing.gasCost += gasCost;
     }
+    this.unpaidGasCostWeiTotal += gasCost;
 
     const totalGasCost = this.unpaidInclusions.reduce((sum, entry) => sum + entry.gasCost, 0n);
+    logEvent("error", "bundler.unpaid_inclusion", {
+      ...context,
+      gasCostWei: gasCost.toString(),
+      recentUnpaidOperations: this.unpaidInclusions.length,
+      recentUnpaidGasCostWei: totalGasCost.toString(),
+      maxUnpaidOperations,
+      maxUnpaidGasCostWei: maxUnpaidGasCostWei.toString(),
+    });
+
     if (
       this.unpaidInclusions.length >= maxUnpaidOperations ||
       totalGasCost >= maxUnpaidGasCostWei
@@ -889,8 +979,47 @@ export class BundlerService {
         openUntil: new Date(this.circuitOpenUntil).toISOString(),
       });
       // Start the next window fresh so a short cooldown cannot re-trip on already-counted entries.
-      this.unpaidInclusions.length = 0;
+      this.unpaidInclusions = [];
+      this.holdPendingUserOperations("circuit_open");
     }
+
+    this.persistCircuitBreakerState();
+  }
+
+  /** Marks every pending op as held by Servo (keeps the first reason when already held). */
+  holdPendingUserOperations(reason: string): void {
+    for (const operation of this.userOperations.values()) {
+      if (operation.state === "pending") {
+        this.holdUserOperation(operation, reason);
+      }
+    }
+  }
+
+  private holdUserOperation(operation: StoredUserOperation, reason: string): void {
+    if (operation.heldReason !== null) {
+      return;
+    }
+    operation.heldReason = reason;
+    this.persistence?.markPendingOperationHeld?.(operation.hash, reason);
+  }
+
+  /**
+   * Finalizes held pending ops whose quote has expired, without touching sender reputation: they never
+   * reached the chain because of Servo, not the sender. Returns the expired hashes.
+   */
+  expireHeldUserOperations(now = Date.now()): string[] {
+    const expired: string[] = [];
+    for (const operation of this.userOperations.values()) {
+      if (
+        operation.state === "pending" &&
+        operation.heldReason !== null &&
+        isQuoteExpired(operation.userOperation.paymasterAndData, now)
+      ) {
+        this.finalizeWithoutInclusion(operation, EXPIRED_WHILE_HELD_REASON);
+        expired.push(operation.hash);
+      }
+    }
+    return expired;
   }
 
   private recordReputationFailure(userOperation: UserOperation): void {
@@ -1078,6 +1207,7 @@ export class BundlerService {
     }
 
     if (this.isCircuitOpen()) {
+      this.holdPendingUserOperations("circuit_open");
       return null;
     }
 
@@ -1117,12 +1247,20 @@ export class BundlerService {
     };
   }
 
-  releaseUserOperations(userOpHashesInput: unknown[]): void {
+  /**
+   * Returns claimed ops to the pending queue. Pass `heldReason` when Servo (not the op) is why they were
+   * not submitted, so an expiry while waiting is not charged to the sender.
+   */
+  releaseUserOperations(userOpHashesInput: unknown[], heldReason?: string): void {
     for (const input of userOpHashesInput) {
       const userOpHash = parseHashField(input, "userOpHash");
       const operation = this.userOperations.get(userOpHash);
       if (!operation || operation.state !== "submitting") {
         continue;
+      }
+
+      if (heldReason !== undefined) {
+        this.holdUserOperation(operation, heldReason);
       }
 
       operation.state = "pending";
@@ -1223,7 +1361,18 @@ export class BundlerService {
       );
       if (operation.reason !== null && PENALIZED_FAILURE_REASONS.has(operation.reason)) {
         this.recordReputationFailure(operation.userOperation);
-        this.recordUnpaidInclusion(gasCost);
+        this.recordUnpaidInclusion(
+          operation.reason === BUNDLE_SUBMISSION_REVERTED_REASON
+            ? `tx:${submission.transactionHash}`
+            : `op:${userOpHash}`,
+          gasCost,
+          {
+            userOpHash,
+            sender: operation.userOperation.sender,
+            reason: operation.reason,
+            transactionHash: submission.transactionHash,
+          },
+        );
       }
     }
 
@@ -1286,6 +1435,25 @@ export class BundlerService {
       });
     }
 
+    // A held op whose quote ran out while Servo kept it queued fails validation through no fault of
+    // its sender; record it as such instead of penalizing the sender's reputation.
+    if (
+      operation.heldReason !== null &&
+      isQuoteExpired(operation.userOperation.paymasterAndData, Date.now())
+    ) {
+      this.finalizeWithoutInclusion(operation, EXPIRED_WHILE_HELD_REASON, reason);
+      return;
+    }
+
+    this.finalizeWithoutInclusion(operation, reason);
+    this.recordReputationFailure(operation.userOperation);
+  }
+
+  private finalizeWithoutInclusion(
+    operation: StoredUserOperation,
+    reason: string,
+    detail?: string,
+  ): void {
     operation.state = "failed";
     operation.bundleHash = null;
     operation.submissionTxHash = null;
@@ -1301,9 +1469,16 @@ export class BundlerService {
     operation.finalizedAt = Date.now();
     this.userOpsFailedTotal += 1;
     incrementReasonCounter(this.simulationFailureReasons, reason);
-    this.recordReputationFailure(operation.userOperation);
+    if (reason === EXPIRED_WHILE_HELD_REASON) {
+      logEvent("warn", "bundler.held_operation_expired", {
+        userOpHash: operation.hash,
+        sender: operation.userOperation.sender,
+        heldReason: operation.heldReason,
+        ...(detail !== undefined ? { detail } : {}),
+      });
+    }
     this.persistFinalizedOperation(operation);
-    this.persistence?.removePendingOperation(userOpHash);
+    this.persistence?.removePendingOperation(operation.hash);
     this.enforceFinalizedRetention();
   }
 
@@ -1324,6 +1499,7 @@ export class BundlerService {
     effectiveGasPrice = null,
     receiptLogs = null,
     finalizedAt = null,
+    heldReason = null,
   }: {
     hash: string;
     userOperation: UserOperation;
@@ -1341,6 +1517,7 @@ export class BundlerService {
     effectiveGasPrice?: bigint | null;
     receiptLogs?: UserOperationReceiptLog[] | null;
     finalizedAt?: number | null;
+    heldReason?: string | null;
   }): StoredUserOperation {
     return {
       hash,
@@ -1361,6 +1538,7 @@ export class BundlerService {
       effectiveGasPrice,
       receiptLogs,
       finalizedAt,
+      heldReason,
     };
   }
 
@@ -1385,6 +1563,7 @@ export class BundlerService {
     operation.effectiveGasPrice = null;
     operation.receiptLogs = null;
     operation.finalizedAt = null;
+    operation.heldReason = null;
 
     this.persistence?.deleteFinalizedOperation(operation.hash);
     this.persistence?.savePendingOperation(

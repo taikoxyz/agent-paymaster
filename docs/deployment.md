@@ -13,8 +13,8 @@
 
 ### Paymaster configuration
 
-`ServoPaymaster` has no on-chain guardrails beyond the bundler allowlist: it trusts the off-chain
-quote signer to bound every field before signing. Servo's off-chain quote generator applies the 5%
+Servo's off-chain quote generator bounds every quote before signing, and the replacement
+`ServoPaymaster` re-checks the critical fields on-chain (see below). The quote generator applies the 5%
 surcharge (baked into the signed `exchangeRate`), sets `validUntil = now + PAYMASTER_QUOTE_TTL_SECONDS`
 (default 90s), caps gas limits and `maxFeePerGas`, checks the sender's USDC balance/allowance, and
 sets `allowAllBundlers = false`.
@@ -31,7 +31,21 @@ The bundler also needs `BUNDLER_ALLOWED_PAYMASTERS` (or `PAYMASTER_ADDRESS`) set
 start with a submitter key but no allowed paymaster. Its chain RPC must support `eth_simulateV1`
 (used to drop ops whose `postOp` would revert); without it the submitter holds every op and admission
 pauses. The circuit breaker (`BUNDLER_CIRCUIT_*`) closes the bundler for everyone after repeated unpaid
-inclusions; alert on `circuit_opened` log events and on `/health` `circuitBreaker.open`.
+inclusions. Its state (open-until plus the recent unpaid inclusions) is stored in the bundler's SQLite
+database, so a restart does not clear a cooldown. A reverted bundle counts as one unpaid event however
+many ops it carried, and a receipt without `gasUsed` is costed at the declared gas limit instead of zero.
+
+Alerting:
+
+- Every unpaid inclusion logs an error-level `bundler.unpaid_inclusion` event and increments
+  `api_bundler_unpaid_inclusions_total` / `api_bundler_unpaid_gas_cost_wei_total`. Alert on any increase:
+  a slow leak that stays under the trip thresholds is otherwise invisible.
+- `bundler.circuit_opened` logs, `api_bundler_circuit_breaker_open == 1` and `/health`
+  `circuitBreaker.open` mean admission and submission are closed.
+
+Ops that Servo holds back (postOp simulation unavailable, breaker cooldown, submitter not allowlisted,
+send failures) and whose quotes expire while waiting are finalized as `expired_while_held`. That reason
+does not count against the sender's reputation.
 
 The on-chain policy and penalty-hook changes require deploying a new `ServoPaymaster`, funding its
 EntryPoint deposit, allowlisting the submitter, and updating `PAYMASTER_ADDRESS` /
@@ -41,10 +55,32 @@ The paymaster also enforces `sponsorshipLimits` on-chain (default: 1 gwei `maxFe
 1.5M verification gas, 300k `preVerificationGas`, 500k / 200k paymaster gas). Keep them at or above the
 API/bundler caps; the admin updates them with `setSponsorshipLimits`.
 
+The API reads `sponsorshipLimits()`, `settlementToken()` and `minExchangeRate()` from the paymaster on
+`TAIKO_RPC_URL` (cached for `PAYMASTER_POLICY_REFRESH_MS`, default 30s). It refuses to quote, with an
+explicit JSON-RPC error, while:
+
+- the policy cannot be read (`paymaster_policy_unavailable`),
+- the settlement token is unset or differs from the configured USDC, or an API cap
+  (`PAYMASTER_MAX_*`, `PAYMASTER_MAX_FEE_PER_GAS_WEI`) exceeds its on-chain limit
+  (`paymaster_policy_mismatch`, with the offending fields listed),
+- the exchange rate it would sign is below `minExchangeRate` (`exchange_rate_below_minimum`).
+
+`/health` and `/status` report `dependencies.paymasterPolicy` and turn `degraded` on any of these, and
+also when the signed rate is less than `PAYMASTER_EXCHANGE_RATE_HEADROOM_ALERT_BPS` (default 2000 =
+20%) above the floor. `/metrics` exports `api_paymaster_exchange_rate_headroom_bps` and
+`api_paymaster_policy_status`.
+
 It also requires a settlement policy: `setSettlementPolicy(USDC, minExchangeRate)` (the deploy script
 reads `SETTLEMENT_TOKEN_ADDRESS` and `MIN_EXCHANGE_RATE`). Until it is set, every quote is rejected. Keep
 `minExchangeRate` (USDC base units per 1 ETH) safely below the market rate, e.g. `1000000000` for
-1000 USDC/ETH, and lower it before ETH falls toward it, or valid quotes start failing.
+1000 USDC/ETH, and lower it before ETH falls toward it, or valid quotes start failing. The headroom
+alert above is the signal to act.
+
+Prefund is off by design and cannot be turned on by configuration: the contract rejects any quote
+whose ERC-20 flags byte is non-zero (`SettlementFlagsForbidden`), and that byte carries Pimlico's
+`preFundPresent`, `constantFeePresent` and `recipientPresent` bits. Moving to prefund (or a constant fee
+or a separate recipient) later needs a contract change and a `ServoPaymaster` redeploy, not just an API
+change.
 
 The currently deployed `0x15a5…3393` predates these on-chain policies; they apply only to the replacement.
 

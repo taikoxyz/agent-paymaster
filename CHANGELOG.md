@@ -10,7 +10,17 @@ Format:
 
 ## [Unreleased]
 
+### Added
+
+- The API reads `ServoPaymaster`'s on-chain `sponsorshipLimits`, `settlementToken` and `minExchangeRate` (`PAYMASTER_POLICY_REFRESH_MS`, default 30s) and refuses to quote with `paymaster_policy_unavailable`, `paymaster_policy_mismatch` or `exchange_rate_below_minimum` instead of signing quotes that fail on-chain validation.
+- `/health` and `/status` report `dependencies.paymasterPolicy` and degrade when the policy is unreadable, mismatched, or the signed exchange rate is within `PAYMASTER_EXCHANGE_RATE_HEADROOM_ALERT_BPS` (default 20%) of `minExchangeRate`; `/metrics` exports `api_paymaster_exchange_rate_headroom_bps` and `api_paymaster_policy_status`.
+- Every unpaid inclusion logs an error-level `bundler.unpaid_inclusion` event; `/metrics` exports `api_bundler_unpaid_inclusions_total`, `api_bundler_unpaid_gas_cost_wei_total`, `api_bundler_circuit_breaker_open` and `api_bundler_circuit_breaker_recent_unpaid_operations`.
+
 ### Changed
+
+- Ops Servo holds back (postOp simulation pause, breaker cooldown, allowlist pause, send failure) whose quotes expire are finalized as `expired_while_held` and no longer count against the sender's reputation.
+- The bundler circuit breaker persists its open-until and recent unpaid inclusions in SQLite, so a restart no longer clears a cooldown.
+- A reverted bundle counts as one unpaid event (carrying the whole transaction cost) instead of one per op.
 
 - Signed quotes now set `allowAllBundlers = false`; the bundler submitter EOA must be on `ServoPaymaster`'s bundler allowlist.
 - `pm_getPaymasterData` rejects quotes whose gas limits or `maxFeePerGas` exceed configurable caps, and checks the sender's USDC balance and allowance (or an in-op permit/approve) before signing.
@@ -27,12 +37,14 @@ Format:
 
 ### Fixed
 
+- A reverted bundle receipt without `gasUsed` (or `effectiveGasPrice`) is costed at the declared gas limit and the ops' `maxFeePerGas` instead of zero, so it still counts toward the breaker's cost threshold.
 - `/rpc` enforces a request body limit; metrics label unknown JSON-RPC methods as `<unknown>`, drop the per-IP sender-churn label, bound reason counters, and escape label values.
 - Senders whose ops revert the bundle or the paymaster `postOp` accrue bundler reputation failures.
 
 ### Docs
 
 - Servo agent skill now prepends the USDC permit to `callData` via `executeBatch` instead of passing it as an ignored side parameter.
+- `ServoPaymaster` rejects any quote with a non-zero ERC-20 flags byte, so moving to prefund (or a constant fee / recipient) later requires a contract change and redeploy.
 
 ## [v0.3.4] - 2026-04-17
 
