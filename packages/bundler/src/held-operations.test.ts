@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getPaymasterValidUntil } from "./quote-validity.js";
+import { SimulatedHandleOpsRevertedError } from "./submitter.js";
 import {
   ENTRY_POINT,
   OTHER_SENDER,
@@ -140,6 +141,22 @@ describe("ops held for Servo-side reasons", () => {
 
     service.markUserOperationFailed(hash, "AA23 reverted");
 
+    expect(
+      await rejectionReason(service.sendUserOperation(sponsoredOp({ nonce: "0x2" }), ENTRY_POINT)),
+    ).toBe("sender_throttled");
+  });
+
+  it("keeps penalizing handleops_simulation_reverted: the revert is attributable to the op", async () => {
+    const service = createSponsoringService({ reputationThrottleFailures: 1 });
+    const client = new ScriptedClient();
+    client.simulation = new SimulatedHandleOpsRevertedError(0);
+    await service.sendUserOperation(sponsoredOp(), ENTRY_POINT);
+
+    await submitterFor(service, client, { maxSimulationRevertAttempts: 1 }).tick();
+
+    expect(service.getHealth().operationalMetrics.simulationFailureReasons).toEqual({
+      handleops_simulation_reverted: 1,
+    });
     expect(
       await rejectionReason(service.sendUserOperation(sponsoredOp({ nonce: "0x2" }), ENTRY_POINT)),
     ).toBe("sender_throttled");
