@@ -2,6 +2,8 @@ import {
   computeServoPaymasterSigningHash,
   type JsonRpcRequest,
   type JsonRpcResponse,
+  RPC_RESOURCE_UNAVAILABLE,
+  SERVO_GAS_LIMIT_DEFAULTS,
 } from "@agent-paymaster/shared";
 import {
   concatHex,
@@ -16,6 +18,7 @@ import { describe, expect, it } from "vitest";
 
 import type { BundlerClient } from "./bundler-client.js";
 import { callDataGrantsTokenAllowance } from "./paymaster-parsing.js";
+import type { OnChainPaymasterPolicy } from "./paymaster-policy.js";
 import {
   type GasPriceGuidance,
   PaymasterRpcError,
@@ -409,5 +412,177 @@ describe("gas guidance edge cases", () => {
           priceProvider: new StaticPriceProvider(3_000_000_000n),
         }),
     ).toThrow("tokenStateReader is required");
+  });
+});
+
+describe("on-chain paymaster policy", () => {
+  // Static market rate 3_000_000_000 with the default 5% surcharge signs 3_150_000_000.
+  const SIGNED_RATE = 3_150_000_000n;
+
+  const policy = (overrides: Partial<OnChainPaymasterPolicy> = {}): OnChainPaymasterPolicy => ({
+    limits: {
+      maxFeePerGas: 1_000_000_000n,
+      maxCallGasLimit: SERVO_GAS_LIMIT_DEFAULTS.maxCallGasLimit,
+      maxVerificationGasLimit: SERVO_GAS_LIMIT_DEFAULTS.maxVerificationGasLimit,
+      maxPreVerificationGas: SERVO_GAS_LIMIT_DEFAULTS.maxPreVerificationGas,
+      maxPaymasterVerificationGasLimit: SERVO_GAS_LIMIT_DEFAULTS.maxPaymasterVerificationGasLimit,
+      maxPaymasterPostOpGasLimit: SERVO_GAS_LIMIT_DEFAULTS.maxPaymasterPostOpGasLimit,
+    },
+    settlementToken: TOKEN,
+    minExchangeRate: 1_000_000_000n,
+    ...overrides,
+  });
+
+  const withPolicy = (
+    source: OnChainPaymasterPolicy | Error,
+    overrides: PaymasterServiceConfigInput = {},
+  ) =>
+    createService({
+      policySource: {
+        getPolicy: async () => {
+          if (source instanceof Error) {
+            throw source;
+          }
+          return source;
+        },
+      },
+      ...overrides,
+    });
+
+  const quoteError = (service: PaymasterService, method = "pm_getPaymasterData") =>
+    rpcError(service.handleRpc(method, [userOp(), ENTRY_POINT, "taikoMainnet"]));
+
+  it("signs when the quote satisfies the on-chain policy", async () => {
+    await expect(
+      withPolicy(policy()).handleRpc("pm_getPaymasterData", [
+        userOp(),
+        ENTRY_POINT,
+        "taikoMainnet",
+      ]),
+    ).resolves.toMatchObject({ isStub: false });
+  });
+
+  it("refuses to sign an exchange rate below minExchangeRate", async () => {
+    const error = await quoteError(withPolicy(policy({ minExchangeRate: SIGNED_RATE + 1n })));
+    expect(error.code).toBe(RPC_RESOURCE_UNAVAILABLE);
+    expect(error.data).toMatchObject({
+      reason: "exchange_rate_below_minimum",
+      exchangeRate: SIGNED_RATE.toString(),
+      minExchangeRate: (SIGNED_RATE + 1n).toString(),
+    });
+  });
+
+  it("accepts an exchange rate exactly at the floor", async () => {
+    await expect(
+      withPolicy(policy({ minExchangeRate: SIGNED_RATE })).handleRpc("pm_getPaymasterData", [
+        userOp(),
+        ENTRY_POINT,
+        "taikoMainnet",
+      ]),
+    ).resolves.toMatchObject({ isStub: false });
+  });
+
+  it("refuses stub quotes too, since the final quote could never validate", async () => {
+    const error = await quoteError(
+      withPolicy(policy({ minExchangeRate: SIGNED_RATE * 2n })),
+      "pm_getPaymasterStubData",
+    );
+    expect(error.data).toMatchObject({ reason: "exchange_rate_below_minimum" });
+  });
+
+  it("refuses to quote while API caps exceed the on-chain sponsorship limits", async () => {
+    const base = policy();
+    const error = await quoteError(
+      withPolicy({ ...base, limits: { ...base.limits, maxCallGasLimit: 1_000_000n } }),
+    );
+    expect(error.code).toBe(RPC_RESOURCE_UNAVAILABLE);
+    expect(error.data).toMatchObject({
+      reason: "paymaster_policy_mismatch",
+      violations: [
+        {
+          reason: "api_cap_exceeds_onchain_limit",
+          field: "maxCallGasLimit",
+          apiCap: "3000000",
+          onChainLimit: "1000000",
+        },
+      ],
+    });
+  });
+
+  it("refuses to quote a token the paymaster does not settle in", async () => {
+    const error = await quoteError(
+      withPolicy(policy({ settlementToken: "0x0000000000000000000000000000000000000000" })),
+    );
+    expect(error.data).toMatchObject({
+      reason: "paymaster_policy_mismatch",
+      violations: [{ reason: "settlement_policy_unset" }],
+    });
+  });
+
+  it("fails closed when the on-chain policy cannot be read", async () => {
+    const error = await quoteError(withPolicy(new Error("rpc down")));
+    expect(error.code).toBe(RPC_RESOURCE_UNAVAILABLE);
+    expect(error.data).toMatchObject({
+      reason: "paymaster_policy_unavailable",
+      detail: "rpc down",
+    });
+  });
+
+  describe("getPolicyHealth", () => {
+    it("is undefined without a policy source", async () => {
+      await expect(createService().getPolicyHealth()).resolves.toBeUndefined();
+    });
+
+    it("reports ok with the exchange-rate headroom over the floor", async () => {
+      // (3_150_000_000 - 1_500_000_000) / 1_500_000_000 = 110%
+      const health = await withPolicy(
+        policy({ minExchangeRate: 1_500_000_000n }),
+      ).getPolicyHealth();
+      expect(health).toMatchObject({
+        status: "ok",
+        exchangeRate: SIGNED_RATE.toString(),
+        minExchangeRate: "1500000000",
+        headroomBps: 11_000,
+        alertHeadroomBps: 2_000,
+      });
+    });
+
+    it("reports low_headroom under the configured threshold", async () => {
+      // (3_150_000_000 - 3_000_000_000) / 3_000_000_000 = 5%
+      const service = withPolicy(policy({ minExchangeRate: 3_000_000_000n }), {
+        exchangeRateHeadroomAlertBps: 1_000,
+      });
+      await expect(service.getPolicyHealth()).resolves.toMatchObject({
+        status: "low_headroom",
+        headroomBps: 500,
+        alertHeadroomBps: 1_000,
+      });
+    });
+
+    it("reports below_minimum when quotes would fail validation", async () => {
+      const health = await withPolicy(
+        policy({ minExchangeRate: SIGNED_RATE * 2n }),
+      ).getPolicyHealth();
+      expect(health).toMatchObject({ status: "below_minimum", headroomBps: -5_000 });
+    });
+
+    it("reports mismatch when API caps exceed on-chain limits", async () => {
+      const base = policy();
+      const health = await withPolicy({
+        ...base,
+        limits: { ...base.limits, maxFeePerGas: 1n },
+      }).getPolicyHealth();
+      expect(health).toMatchObject({
+        status: "mismatch",
+        violations: [expect.objectContaining({ field: "maxFeePerGas" })],
+      });
+    });
+
+    it("reports unavailable when the policy cannot be read", async () => {
+      await expect(withPolicy(new Error("rpc down")).getPolicyHealth()).resolves.toMatchObject({
+        status: "unavailable",
+        error: "rpc down",
+      });
+    });
   });
 });

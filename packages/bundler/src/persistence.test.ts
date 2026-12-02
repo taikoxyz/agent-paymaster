@@ -83,6 +83,7 @@ describe("BundlerPersistenceStore", () => {
         state: "pending",
         submissionTxHash: null,
         submissionStartedAt: null,
+        heldReason: null,
       });
     });
 
@@ -194,6 +195,46 @@ describe("BundlerPersistenceStore", () => {
     it("returns an empty array when no reputations exist", () => {
       const store = createStore();
       expect(store.loadSenderReputations()).toEqual([]);
+    });
+  });
+  // ── Servo-side holds and circuit breaker ───────────────────────────
+
+  describe("held operations and circuit breaker state", () => {
+    it("persists why a pending operation is held and clears it when re-saved", () => {
+      const store = createStore();
+      store.savePendingOperation("0xheld", "0xentry", buildUserOperation(), 1_000);
+      store.markPendingOperationHeld("0xheld", "circuit_open");
+
+      expect(store.loadPendingOperations()[0]?.heldReason).toBe("circuit_open");
+
+      store.savePendingOperation("0xheld", "0xentry", buildUserOperation(), 2_000);
+      expect(store.loadPendingOperations()[0]?.heldReason).toBeNull();
+    });
+
+    it("round-trips circuit breaker state", () => {
+      const store = createStore();
+      expect(store.loadCircuitBreakerState()).toBeNull();
+
+      store.saveCircuitBreakerState({
+        openUntil: 5_000,
+        unpaidInclusions: [
+          { key: "tx:0xabc", at: 1_000, gasCost: 10n ** 30n },
+          { key: "op:0xdef", at: 2_000, gasCost: 7n },
+          { key: "tx:0x123", at: 3_000, gasCost: 9n, tripped: true },
+        ],
+      });
+
+      expect(store.loadCircuitBreakerState()).toEqual({
+        openUntil: 5_000,
+        unpaidInclusions: [
+          { key: "tx:0xabc", at: 1_000, gasCost: 10n ** 30n },
+          { key: "op:0xdef", at: 2_000, gasCost: 7n },
+          { key: "tx:0x123", at: 3_000, gasCost: 9n, tripped: true },
+        ],
+      });
+
+      store.saveCircuitBreakerState({ openUntil: null, unpaidInclusions: [] });
+      expect(store.loadCircuitBreakerState()).toEqual({ openUntil: null, unpaidInclusions: [] });
     });
   });
 });

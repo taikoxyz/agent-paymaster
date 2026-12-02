@@ -340,6 +340,21 @@ describe.runIf(runE2E)("E2E: Anvil cold-start (single UserOp bootstrap)", () => 
   // -------------------------------------------------------------------------
   // Pre-flight: verify fresh state
   // -------------------------------------------------------------------------
+  it("reads ServoPaymaster's on-chain policy and reports it in /health", async () => {
+    const health = (await (await app.request("/health")).json()) as {
+      dependencies: { paymasterPolicy?: Record<string, unknown> };
+    };
+
+    // The fixture sets settlementToken = USDC and minExchangeRate = 1, so headroom is ample.
+    expect(health.dependencies.paymasterPolicy).toMatchObject({
+      status: "ok",
+      minExchangeRate: "1",
+    });
+    expect(String(health.dependencies.paymasterPolicy?.settlementToken).toLowerCase()).toBe(
+      fixture.usdc.toLowerCase(),
+    );
+  });
+
   it("counterfactual account has USDC, no code, no ETH", async () => {
     const publicClient = createPublicClient({ chain: anvilChain, transport: http(ANVIL_RPC) });
     const agent = privateKeyToAccount(AGENT_PK);

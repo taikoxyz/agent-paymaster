@@ -562,10 +562,14 @@ export class BundlerSubmitter {
     await this.refreshBalance();
     await this.checkBundlerAllowlist();
     await this.recoverSubmittedTransactions();
+    // Runs even while paused so ops whose quotes ran out during a Servo-side hold are finalized
+    // promptly, without the reputation penalty a failed simulation would carry.
+    this.service.expireHeldUserOperations();
 
     // Without an allowlist entry every handleOps fails validation (BundlerNotAllowed); keep ops
     // pending instead of burning them as failures until an operator fixes the allowlist.
     if (this.allowlistError !== null) {
+      this.service.holdPendingUserOperations("submission_paused");
       return;
     }
 
@@ -686,8 +690,8 @@ export class BundlerSubmitter {
   }
 
   /**
-   * While admission is paused on the simulator, the queue may drain (held ops expire and fail normal
-   * validation), leaving nothing to retry through dropUnpaidOperations. Probe the simulator directly so
+   * While admission is paused on the simulator, the queue may drain (held ops expire and are finalized
+   * as `expired_while_held`), leaving nothing to retry through dropUnpaidOperations. Probe the simulator directly so
    * a recovered RPC reopens admission without a restart.
    */
   private async probeSimulationRecovery(): Promise<void> {
@@ -793,7 +797,10 @@ export class BundlerSubmitter {
         continue;
       }
 
-      this.service.releaseUserOperations(operations.map((operation) => operation.hash));
+      this.service.releaseUserOperations(
+        operations.map((operation) => operation.hash),
+        "submission_dropped",
+      );
       this.lastError = `submission transaction ${transactionHash} disappeared before confirmation`;
       logEvent("warn", "bundler.submission_released_stale_transaction", {
         transactionHash,
@@ -876,6 +883,7 @@ export class BundlerSubmitter {
         ) {
           this.service.releaseUserOperations(
             activeClaim.userOperations.slice(index).map((operation) => operation.hash),
+            this.service.isCircuitOpen() ? "circuit_open" : "inflight_limit",
           );
           return;
         }
@@ -898,7 +906,7 @@ export class BundlerSubmitter {
     // A sibling bundle finalized earlier in this tick may have opened the breaker after these ops were
     // claimed; never broadcast during cooldown.
     if (this.service.isCircuitOpen()) {
-      this.service.releaseUserOperations(userOpHashes);
+      this.service.releaseUserOperations(userOpHashes, "circuit_open");
       return;
     }
 
@@ -907,7 +915,7 @@ export class BundlerSubmitter {
       transactionHash = await this.client.submitHandleOps(simulation.request);
     } catch (error) {
       const reason = extractBundlerErrorReason(error);
-      this.service.releaseUserOperations(userOpHashes);
+      this.service.releaseUserOperations(userOpHashes, "submission_send_failed");
       this.lastError = reason;
       logEvent("warn", "bundler.submission_send_failed", {
         entryPoint: activeClaim.entryPoint,
@@ -966,12 +974,13 @@ export class BundlerSubmitter {
       const reason = extractBundlerErrorReason(error);
       if (error instanceof SimulatedHandleOpsRevertedError) {
         // The simulator works; the op fails in the simulated block. Don't close admission, and don't
-        // let it hold the head of the queue: defer the failing op with a bounded retry budget.
+        // let it hold the head of the queue: defer the failing op with a bounded retry budget. This is
+        // the op's own failure, so it is not a Servo-side hold.
         this.lastError = reason;
         this.handleSimulatedRevert(claim, userOpHashes, error.opIndex);
         return false;
       }
-      this.service.releaseUserOperations(userOpHashes);
+      this.service.releaseUserOperations(userOpHashes, "simulation_unavailable");
       this.lastError = `postOp simulation unavailable: ${reason}`;
       this.simulationPauseReason = this.lastError;
       this.syncSubmissionPause();
@@ -988,7 +997,7 @@ export class BundlerSubmitter {
     if (missing.length > 0) {
       // Likely a node/log-shape quirk rather than an attack: hold the ops instead of failing them,
       // and keep admission closed since nothing can pass this gate until the node behaves.
-      this.service.releaseUserOperations(userOpHashes);
+      this.service.releaseUserOperations(userOpHashes, "simulation_incomplete");
       this.lastError = "postOp simulation returned no UserOperationEvent for some ops";
       this.simulationPauseReason = this.lastError;
       this.syncSubmissionPause();
@@ -1023,6 +1032,38 @@ export class BundlerSubmitter {
     return false;
   }
 
+  /**
+   * Gas and price paid for a reverted bundle. A receipt missing either is treated as unknown, never as
+   * zero: fall back to the declared gas limit (what the submitter sent) and the ops' highest
+   * maxFeePerGas, so a malformed receipt cannot hide the loss from the circuit breaker.
+   */
+  private revertedTransactionCost(
+    transactionHash: HexString,
+    operations: ClaimedUserOperation[],
+    receipt: SubmissionReceipt,
+  ): { gasUsed: bigint; gasPrice: bigint } {
+    const userOperations = operations.map((operation) => operation.userOperation);
+    const gasUsed = receipt.gasUsed ?? computeSimulationGasLimit(userOperations);
+    const gasPrice =
+      receipt.effectiveGasPrice ??
+      userOperations.reduce((highest, userOperation) => {
+        const maxFeePerGas = BigInt(userOperation.maxFeePerGas);
+        return maxFeePerGas > highest ? maxFeePerGas : highest;
+      }, 0n);
+
+    if (receipt.gasUsed === undefined || receipt.effectiveGasPrice === undefined) {
+      logEvent("warn", "bundler.receipt_gas_unknown", {
+        transactionHash,
+        gasUsedMissing: receipt.gasUsed === undefined,
+        effectiveGasPriceMissing: receipt.effectiveGasPrice === undefined,
+        assumedGasUsed: gasUsed.toString(),
+        assumedGasPrice: gasPrice.toString(),
+      });
+    }
+
+    return { gasUsed, gasPrice };
+  }
+
   private finalizeSubmittedTransaction(
     transactionHash: HexString,
     operations: ClaimedUserOperation[],
@@ -1033,10 +1074,15 @@ export class BundlerSubmitter {
 
     if (receipt.status === "reverted") {
       // The submitter paid for the reverted transaction; split its cost across the bundle so the
-      // circuit breaker's cost threshold sees the real loss.
+      // circuit breaker's cost threshold sees the real loss. The breaker groups the shares back into
+      // one event by transaction hash.
       const count = BigInt(operations.length);
-      const txGasUsed = receipt.gasUsed ?? 0n;
-      const txGasCost = txGasUsed * (receipt.effectiveGasPrice ?? 0n);
+      const { gasUsed: txGasUsed, gasPrice } = this.revertedTransactionCost(
+        transactionHash,
+        operations,
+        receipt,
+      );
+      const txGasCost = txGasUsed * gasPrice;
       for (const operation of operations) {
         this.service.finalizeUserOperation(operation.hash, {
           transactionHash,
@@ -1044,7 +1090,7 @@ export class BundlerSubmitter {
           blockHash: receipt.blockHash,
           gasUsed: toHex(txGasUsed / count),
           gasCost: toHex(txGasCost / count),
-          effectiveGasPrice,
+          effectiveGasPrice: toHex(gasPrice),
           success: false,
           reason: BUNDLE_SUBMISSION_REVERTED_REASON,
           logs: receipt.logs,

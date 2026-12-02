@@ -34,6 +34,7 @@ const createGateway = (config: CreateAppOptions["config"] = {}) => {
       paymaster: {
         priceProvider: new StaticPriceProvider(3_000_000_000n),
         quoteSignerPrivateKey: `0x${"2".repeat(64)}`,
+        policySource: null,
         paymasterAddress: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         tokenAddresses: { taikoMainnet: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
         gasPriceOracle: { getGasPriceGuidance: async () => null },

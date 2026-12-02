@@ -37,9 +37,9 @@ packages/
 1. Agent builds a partial UserOp with USDC but no ETH
 2. `pm_getPaymasterStubData` via `POST /rpc` → API asks the bundler for best-effort gas limits (`eth_estimateGas` when the sender is already deployed, conservative heuristics otherwise), prices via Chainlink oracle, and returns the paymaster address, token address, and `maxTokenCost`. Stub `paymasterAndData` is signed by a throwaway non-signer key so it estimates like a real quote but can never pass validation
 3. If allowance is insufficient, the client signs an EIP-2612 `permit(MAX_UINT256)` and prepends it to the account `callData` in the same cold-start UserOp
-4. `pm_getPaymasterData` via `POST /rpc` → API encodes a Pimlico ERC-20 mode paymaster config for the exact final UserOp and returns the `personal_sign`-signed `paymasterAndData` (the 5% Servo surcharge is baked into the signed `exchangeRate`; outer paymaster gas caps stay conservative while the inner billed `postOpGas` is intentionally lower). Before signing, the API enforces gas-limit caps (`SERVO_GAS_LIMIT_DEFAULTS`), caps `maxFeePerGas` at min(`PAYMASTER_MAX_FEE_PER_GAS_WEI`, guidance × `PAYMASTER_MAX_FEE_GUIDANCE_MULTIPLIER`), and checks on-chain that the sender holds `maxTokenCost` USDC and either has the allowance or grants it inside the UserOp (a ServoAccount `execute`/`executeBatch` call to USDC: `permit(sender, paymaster, …)` or `approve(paymaster, …)`). Quotes set `allowAllBundlers = false` (mode byte `0x02`), so only bundler EOAs on `ServoPaymaster`'s on-chain allowlist can land them
+4. `pm_getPaymasterData` via `POST /rpc` → API encodes a Pimlico ERC-20 mode paymaster config for the exact final UserOp and returns the `personal_sign`-signed `paymasterAndData` (the 5% Servo surcharge is baked into the signed `exchangeRate`; outer paymaster gas caps stay conservative while the inner billed `postOpGas` is intentionally lower). Before signing, the API enforces gas-limit caps (`SERVO_GAS_LIMIT_DEFAULTS`), caps `maxFeePerGas` at min(`PAYMASTER_MAX_FEE_PER_GAS_WEI`, guidance × `PAYMASTER_MAX_FEE_GUIDANCE_MULTIPLIER`), and checks on-chain that the sender holds `maxTokenCost` USDC and either has the allowance or grants it inside the UserOp (a ServoAccount `execute`/`executeBatch` call to USDC: `permit(sender, paymaster, …)` or `approve(paymaster, …)`). Quotes set `allowAllBundlers = false` (mode byte `0x02`), so only bundler EOAs on `ServoPaymaster`'s on-chain allowlist can land them. The API also reads `ServoPaymaster.sponsorshipLimits()` / `settlementToken()` / `minExchangeRate()` (cached for `PAYMASTER_POLICY_REFRESH_MS`) and refuses to quote (stub or final) while the policy is unreadable (`paymaster_policy_unavailable`), an API cap exceeds its on-chain limit or the token differs (`paymaster_policy_mismatch`), or the signed `exchangeRate` is below `minExchangeRate` (`exchange_rate_below_minimum`); `/health` degrades on any of these and when the headroom over the floor drops under `PAYMASTER_EXCHANGE_RATE_HEADROOM_ALERT_BPS`
 5. Agent submits the final UserOp via `POST /rpc` (`eth_sendUserOperation`)
-6. Bundler admission requires `paymasterAndData` for an allowed paymaster (`BUNDLER_ALLOWED_PAYMASTERS`), gas limits within caps, `preVerificationGas` ≥ the calldata-based minimum, and `maxFeePerGas` ≥ current base fee + `BUNDLER_MIN_PRIORITY_FEE_PER_GAS`. It queues the UserOp, the submitter loop simulates it, then replays `handleOps` with `eth_simulateV1` (base fee pinned to the current block) and drops any op whose simulated `postOp` reverts (`PostOpRevertReason`, i.e. the paymaster would not be paid) before submitting `handleOps` to EntryPoint (and logs estimate-vs-actual drift when finalized). If that simulation cannot run, nothing is sent and admission pauses. The simulation is best-effort (state can change before inclusion), so a circuit breaker closes admission and submission when included ops still go unpaid (`BUNDLER_CIRCUIT_*`); tripping it stops service for everyone, which is the deliberate tradeoff against deposit loss
+6. Bundler admission requires `paymasterAndData` for an allowed paymaster (`BUNDLER_ALLOWED_PAYMASTERS`), gas limits within caps, `preVerificationGas` ≥ the calldata-based minimum, and `maxFeePerGas` ≥ current base fee + `BUNDLER_MIN_PRIORITY_FEE_PER_GAS`. It queues the UserOp, the submitter loop simulates it, then replays `handleOps` with `eth_simulateV1` (base fee pinned to the current block) and drops any op whose simulated `postOp` reverts (`PostOpRevertReason`, i.e. the paymaster would not be paid) before submitting `handleOps` to EntryPoint (and logs estimate-vs-actual drift when finalized). If that simulation cannot run, nothing is sent and admission pauses. The simulation is best-effort (state can change before inclusion), so a circuit breaker closes admission and submission when included ops still go unpaid (`BUNDLER_CIRCUIT_*`); tripping it stops service for everyone, which is the deliberate tradeoff against deposit loss. Breaker state (open-until + recent unpaid inclusions) is persisted in SQLite; a reverted bundle counts as one unpaid event; every unpaid inclusion logs `bundler.unpaid_inclusion` (error) and bumps `api_bundler_unpaid_inclusions_total`. Ops Servo holds back (simulation pause, breaker cooldown, allowlist pause, send failure) whose quotes expire are finalized as `expired_while_held` without a reputation penalty
 7. Pimlico's `SingletonPaymasterV7._validateERC20Mode` verifies the signer and returns a postOp context; no funds are pulled in validation (`preFundInToken = 0`)
 8. UserOp executes. Fresh accounts can be funded at the counterfactual address, deployed via `initCode`, approve USDC, and perform the real action in this same operation
 9. `_postOp` pulls the final USDC cost from the sender to the treasury (the paymaster contract itself); Pimlico's `_expectedPenaltyGasCost` bills EntryPoint's 10% unused-execution-gas penalty in USDC (EntryPoint charges that penalty to the paymaster deposit after `postOp`), and the operator sweeps accumulated USDC via `ServoPaymaster.withdrawToken`
@@ -66,7 +66,7 @@ Monitoring signals exposed in `/metrics` include submitter ETH balance, mempool 
 
 **Solidity 0.8.26** with Foundry (optimizer 200 runs, via-ir, Shanghai EVM — matches Taiko's active fork).
 
-- `ServoPaymaster.sol` — imports Pimlico's `SingletonPaymasterV7` directly from the `pimlico-singleton-paymaster` submodule, and adds an admin-gated `withdrawToken` sweep. Pimlico's `_expectedPenaltyGasCost` is inherited unchanged so EntryPoint's unused-gas penalty is recovered in USDC. `getHash` is overridden to enforce Servo's policy on-chain during validation, independently of the quote signer: ERC-20 quotes only (verifying mode rejected), `allowAllBundlers` off, `maxFeePerGas` and every outer and billed gas limit within `sponsorshipLimits` (`setSponsorshipLimits`), and settlement terms fixed — token must equal `settlementToken`, treasury must be the paymaster itself, no constant-fee / recipient / prefund flags, `exchangeRate` ≥ `minExchangeRate` (`setSettlementPolicy`; unset rejects every quote). A compromised signer can still pick any exchange rate above the floor, long validity windows and which senders to quote. Keep the on-chain limits at or above the API/bundler caps, or valid quotes revert in validation. These contract changes (policy + penalty hook) only apply after deploying a new `ServoPaymaster` and pointing `PAYMASTER_ADDRESS` at it. The off-chain signer sets `treasury = address(this)` so USDC accumulates on the contract.
+- `ServoPaymaster.sol` — imports Pimlico's `SingletonPaymasterV7` directly from the `pimlico-singleton-paymaster` submodule, and adds an admin-gated `withdrawToken` sweep. Pimlico's `_expectedPenaltyGasCost` is inherited unchanged so EntryPoint's unused-gas penalty is recovered in USDC. `getHash` is overridden to enforce Servo's policy on-chain during validation, independently of the quote signer: ERC-20 quotes only (verifying mode rejected), `allowAllBundlers` off, `maxFeePerGas` and every outer and billed gas limit within `sponsorshipLimits` (`setSponsorshipLimits`), and settlement terms fixed — token must equal `settlementToken`, treasury must be the paymaster itself, no constant-fee / recipient / prefund flags (`flags == 0`, so enabling prefund later requires a contract change and redeploy), `exchangeRate` ≥ `minExchangeRate` (`setSettlementPolicy`; unset rejects every quote). A compromised signer can still pick any exchange rate above the floor, long validity windows and which senders to quote. Keep the on-chain limits at or above the API/bundler caps, or valid quotes revert in validation. These contract changes (policy + penalty hook) only apply after deploying a new `ServoPaymaster` and pointing `PAYMASTER_ADDRESS` at it. The off-chain signer sets `treasury = address(this)` so USDC accumulates on the contract.
 - `ServoAccount.sol` — canonical single-owner ERC-4337 account with `execute`/`executeBatch`, ERC-1271 validation, and ERC-721 safe-receive. Fresh-account clients use `executeBatch([USDC.permit(...), ...realCalls])` so allowance setup and the real action happen in one UserOp.
 - `ServoAccountFactory.sol` — deterministic CREATE2 factory for ServoAccount deployment and address derivation
 - `PaymasterStub.sol` — testing stub (in `test/`)
@@ -95,6 +95,8 @@ Optional API hardening:
 - `TRUSTED_PROXY_HOPS` — reverse proxies that append to `X-Forwarded-For`; the client IP is the entry added by the outermost one (default `1`, `0` ignores the header)
 - `TRUST_CF_CONNECTING_IP` — set `true` only when all traffic arrives through Cloudflare (default `false`)
 - `RPC_MAX_BODY_BYTES` — max `/rpc` request body (default `131072`)
+- `PAYMASTER_POLICY_REFRESH_MS` — how often the API re-reads `ServoPaymaster`'s on-chain policy over `TAIKO_RPC_URL` (default `30000`)
+- `PAYMASTER_EXCHANGE_RATE_HEADROOM_ALERT_BPS` — `/health` degrades when the signed exchange rate is less than this far above `minExchangeRate` (default `2000`, 20%)
 
 For live `eth_sendUserOperation` support, the bundler also needs:
 
@@ -114,7 +116,7 @@ Optional bundler tuning:
 - `BUNDLER_MAX_FINALIZED_OPERATIONS` — max retained finalized UserOps, default `10000`
 - `BUNDLER_MIN_PRIORITY_FEE_PER_GAS` — admission floor on `maxPriorityFeePerGas` (and added to the base-fee floor), default `1000000` (0.001 gwei, the submitter's own tip)
 - `BUNDLER_MAX_CALL_GAS_LIMIT` / `BUNDLER_MAX_VERIFICATION_GAS_LIMIT` / `BUNDLER_MAX_PRE_VERIFICATION_GAS` — admission gas caps (same defaults as the API)
-- `BUNDLER_CIRCUIT_MAX_UNPAID_OPS` / `BUNDLER_CIRCUIT_MAX_UNPAID_GAS_COST_WEI` / `BUNDLER_CIRCUIT_WINDOW_MS` / `BUNDLER_CIRCUIT_COOLDOWN_MS` — circuit breaker on included-but-unpaid ops (defaults `3` / `2000000000000000` / `600000` / `1800000`); state is in-memory and resets on restart
+- `BUNDLER_CIRCUIT_MAX_UNPAID_OPS` / `BUNDLER_CIRCUIT_MAX_UNPAID_GAS_COST_WEI` / `BUNDLER_CIRCUIT_WINDOW_MS` / `BUNDLER_CIRCUIT_COOLDOWN_MS` — circuit breaker on included-but-unpaid ops (defaults `3` / `2000000000000000` / `600000` / `1800000`); state is persisted in the bundler's SQLite database and survives restarts
 
 Contract deployment env vars/scripts:
 
@@ -192,24 +194,26 @@ Railway config: `railway.api.json` and `railway.bundler.json` are the in-repo se
 
 ## Config Defaults Worth Knowing
 
-| Var                                     | Default | What                                      |
-| --------------------------------------- | ------- | ----------------------------------------- |
-| `PAYMASTER_SURCHARGE_BPS`               | 500     | 5% surcharge on gas cost                  |
-| `PAYMASTER_QUOTE_TTL_SECONDS`           | 90      | Quote validity window                     |
-| `RATE_LIMIT_MAX_REQUESTS`               | 60      | Requests per window per sender            |
-| `RATE_LIMIT_WINDOW_MS`                  | 60000   | Rate limit window (1 min)                 |
-| `REQUEST_TIMEOUT_MS`                    | 2500    | Upstream request timeout                  |
-| `BUNDLER_CHAIN_ID`                      | 167000  | Bundler chain id + viem chain context     |
-| `BUNDLER_CALL_GAS_BUFFER_PERCENT`       | 15      | Extra buffer on simulated `callGasLimit`  |
-| `BUNDLER_MAX_OPERATIONS_PER_BUNDLE`     | 1       | Safe default bundle size                  |
-| `BUNDLER_MAX_INFLIGHT_TRANSACTIONS`     | 1       | Max submitter txs awaiting confirmation   |
-| `BUNDLER_BUNDLE_POLL_INTERVAL_MS`       | 5000    | Submission loop cadence                   |
-| `BUNDLER_TX_TIMEOUT_MS`                 | 180000  | Release stale unconfirmed txs after 3 min |
-| `BUNDLER_MAX_FINALIZED_OPERATIONS`      | 10000   | Retained finalized UserOps (memory + DB)  |
-| `PAYMASTER_MAX_FEE_PER_GAS_WEI`         | 1e9     | Hard ceiling on signed `maxFeePerGas`     |
-| `PAYMASTER_MAX_FEE_GUIDANCE_MULTIPLIER` | 10      | Max fee vs. `suggestedMaxFeePerGas`       |
-| `TRUSTED_PROXY_HOPS`                    | 1       | Proxies appending to `X-Forwarded-For`    |
-| `RPC_MAX_BODY_BYTES`                    | 131072  | Max `/rpc` body size                      |
+| Var                                          | Default | What                                      |
+| -------------------------------------------- | ------- | ----------------------------------------- |
+| `PAYMASTER_SURCHARGE_BPS`                    | 500     | 5% surcharge on gas cost                  |
+| `PAYMASTER_QUOTE_TTL_SECONDS`                | 90      | Quote validity window                     |
+| `RATE_LIMIT_MAX_REQUESTS`                    | 60      | Requests per window per sender            |
+| `RATE_LIMIT_WINDOW_MS`                       | 60000   | Rate limit window (1 min)                 |
+| `REQUEST_TIMEOUT_MS`                         | 2500    | Upstream request timeout                  |
+| `BUNDLER_CHAIN_ID`                           | 167000  | Bundler chain id + viem chain context     |
+| `BUNDLER_CALL_GAS_BUFFER_PERCENT`            | 15      | Extra buffer on simulated `callGasLimit`  |
+| `BUNDLER_MAX_OPERATIONS_PER_BUNDLE`          | 1       | Safe default bundle size                  |
+| `BUNDLER_MAX_INFLIGHT_TRANSACTIONS`          | 1       | Max submitter txs awaiting confirmation   |
+| `BUNDLER_BUNDLE_POLL_INTERVAL_MS`            | 5000    | Submission loop cadence                   |
+| `BUNDLER_TX_TIMEOUT_MS`                      | 180000  | Release stale unconfirmed txs after 3 min |
+| `BUNDLER_MAX_FINALIZED_OPERATIONS`           | 10000   | Retained finalized UserOps (memory + DB)  |
+| `PAYMASTER_MAX_FEE_PER_GAS_WEI`              | 1e9     | Hard ceiling on signed `maxFeePerGas`     |
+| `PAYMASTER_MAX_FEE_GUIDANCE_MULTIPLIER`      | 10      | Max fee vs. `suggestedMaxFeePerGas`       |
+| `TRUSTED_PROXY_HOPS`                         | 1       | Proxies appending to `X-Forwarded-For`    |
+| `RPC_MAX_BODY_BYTES`                         | 131072  | Max `/rpc` body size                      |
+| `PAYMASTER_POLICY_REFRESH_MS`                | 30000   | On-chain policy re-read interval          |
+| `PAYMASTER_EXCHANGE_RATE_HEADROOM_ALERT_BPS` | 2000    | `/health` alert: headroom over min rate   |
 
 ## Networks
 

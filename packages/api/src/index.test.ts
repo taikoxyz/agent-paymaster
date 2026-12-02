@@ -5,7 +5,12 @@ import { EntryPointMonitor } from "./entrypoint-monitor.js";
 import { createApp, validateConfig } from "./index.js";
 import { StaticPriceProvider } from "./test-helpers.js";
 import { FixedWindowRateLimiter } from "./rate-limit.js";
-import type { JsonRpcRequest, JsonRpcResponse } from "@agent-paymaster/shared";
+import type { OnChainPaymasterPolicy, PaymasterPolicySource } from "./paymaster-policy.js";
+import {
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+  SERVO_GAS_LIMIT_DEFAULTS,
+} from "@agent-paymaster/shared";
 
 const ENTRY_POINT_V07 = "0x0000000071727de22e5e9d8baf0edac6f37da032";
 const TEST_QUOTE_SIGNER_PRIVATE_KEY = `0x${"2".repeat(64)}` as const;
@@ -113,6 +118,14 @@ class FakeBundlerClient implements BundlerClient {
           revertReasons: {
             AA23_reverted: 1,
           },
+          unpaidInclusionsTotal: 2,
+          unpaidGasCostWeiTotal: "4000000000000000",
+        },
+        circuitBreaker: {
+          open: true,
+          openUntil: "2026-12-01T12:00:00.000Z",
+          recentUnpaidOperations: 1,
+          recentUnpaidGasCostWei: "1000",
         },
       },
     };
@@ -192,6 +205,7 @@ const createTestApp = (
   bundlerClient: BundlerClient,
   options: {
     rateLimiter?: FixedWindowRateLimiter;
+    policySource?: PaymasterPolicySource | null;
   } = {},
 ) =>
   createApp({
@@ -202,6 +216,7 @@ const createTestApp = (
       paymaster: {
         priceProvider: new StaticPriceProvider(3_000_000_000n),
         quoteSignerPrivateKey: TEST_QUOTE_SIGNER_PRIVATE_KEY,
+        policySource: options.policySource ?? null,
         paymasterAddress: TEST_PAYMASTER_ADDRESS,
         accountFactoryAddress: TEST_FACTORY_ADDRESS,
         gasPriceOracle: {
@@ -420,6 +435,10 @@ describe("api gateway", () => {
     expect(body).toContain("api_quote_to_submission_conversion_ratio 0");
     expect(body).toContain('api_userop_simulation_failures_total{reason="simulation_failed"} 1');
     expect(body).toContain('api_userop_revert_reasons_total{reason="AA23_reverted"} 1');
+    expect(body).toContain("api_bundler_unpaid_inclusions_total 2");
+    expect(body).toContain("api_bundler_unpaid_gas_cost_wei_total 4000000000000000");
+    expect(body).toContain("api_bundler_circuit_breaker_open 1");
+    expect(body).toContain("api_bundler_circuit_breaker_recent_unpaid_operations 1");
   });
 
   it("serves OpenAPI description", async () => {
@@ -828,6 +847,7 @@ describe("api gateway", () => {
         paymaster: {
           priceProvider: new StaticPriceProvider(3_000_000_000n),
           quoteSignerPrivateKey: TEST_QUOTE_SIGNER_PRIVATE_KEY,
+          policySource: null,
           paymasterAddress: TEST_PAYMASTER_ADDRESS,
           tokenAddresses: { taikoMainnet: TEST_TOKEN_ADDRESS },
         },
@@ -859,6 +879,7 @@ describe("api gateway", () => {
         paymaster: {
           priceProvider: new StaticPriceProvider(3_000_000_000n),
           quoteSignerPrivateKey: TEST_QUOTE_SIGNER_PRIVATE_KEY,
+          policySource: null,
           paymasterAddress: TEST_PAYMASTER_ADDRESS,
           tokenAddresses: { taikoMainnet: TEST_TOKEN_ADDRESS },
         },
@@ -889,6 +910,7 @@ describe("api gateway", () => {
         paymaster: {
           priceProvider: new StaticPriceProvider(3_000_000_000n),
           quoteSignerPrivateKey: TEST_QUOTE_SIGNER_PRIVATE_KEY,
+          policySource: null,
           paymasterAddress: TEST_PAYMASTER_ADDRESS,
           tokenAddresses: { taikoMainnet: TEST_TOKEN_ADDRESS },
         },
@@ -1097,5 +1119,116 @@ describe("api gateway", () => {
     });
 
     expect(bundlerClient.rpcCalls).toHaveLength(0);
+  });
+});
+
+describe("on-chain paymaster policy health", () => {
+  interface HealthBody {
+    status: string;
+    dependencies: { paymasterPolicy: Record<string, unknown> };
+  }
+  const readJson = async <T>(response: Response | Promise<Response>): Promise<T> =>
+    (await (await response).json()) as T;
+  // StaticPriceProvider(3_000_000_000n) + 5% surcharge signs 3_150_000_000.
+  const policySource = (minExchangeRate: bigint): PaymasterPolicySource => ({
+    getPolicy: async (): Promise<OnChainPaymasterPolicy> => ({
+      limits: {
+        maxFeePerGas: 1_000_000_000n,
+        ...SERVO_GAS_LIMIT_DEFAULTS,
+      },
+      settlementToken: TEST_TOKEN_ADDRESS,
+      minExchangeRate,
+    }),
+  });
+
+  it("reports policy headroom and stays ok when it is ample", async () => {
+    const app = createTestApp(new FakeBundlerClient(), {
+      policySource: policySource(1_000_000_000n),
+    });
+
+    const payload = await readJson<HealthBody>(app.request("/health"));
+    expect(payload.status).toBe("ok");
+    expect(payload.dependencies.paymasterPolicy).toMatchObject({
+      status: "ok",
+      exchangeRate: "3150000000",
+      minExchangeRate: "1000000000",
+      headroomBps: 21_500,
+    });
+  });
+
+  it("degrades /health and /status when headroom over minExchangeRate is low", async () => {
+    const app = createTestApp(new FakeBundlerClient(), {
+      policySource: policySource(3_000_000_000n),
+    });
+
+    const health = await readJson<HealthBody>(app.request("/health"));
+    expect(health.status).toBe("degraded");
+    expect(health.dependencies.paymasterPolicy).toMatchObject({
+      status: "low_headroom",
+      headroomBps: 500,
+    });
+
+    const status = await readJson<HealthBody>(app.request("/status"));
+    expect(status.status).toBe("degraded");
+    expect(status.dependencies.paymasterPolicy.status).toBe("low_headroom");
+  });
+
+  it("degrades /health when the policy cannot be read", async () => {
+    const app = createTestApp(new FakeBundlerClient(), {
+      policySource: {
+        getPolicy: async () => {
+          throw new Error("rpc down");
+        },
+      },
+    });
+
+    const payload = await readJson<HealthBody>(app.request("/health"));
+    expect(payload.status).toBe("degraded");
+    expect(payload.dependencies.paymasterPolicy).toMatchObject({
+      status: "unavailable",
+      error: "rpc down",
+    });
+  });
+
+  it("exports headroom and policy status in /metrics", async () => {
+    const app = createTestApp(new FakeBundlerClient(), {
+      policySource: policySource(3_000_000_000n),
+    });
+
+    const body = await (await app.request("/metrics")).text();
+    expect(body).toContain("api_paymaster_exchange_rate_headroom_bps 500");
+    expect(body).toContain('api_paymaster_policy_status{status="low_headroom"} 1');
+  });
+
+  it("returns the policy refusal reason over /rpc", async () => {
+    const app = createTestApp(new FakeBundlerClient(), {
+      policySource: policySource(10_000_000_000n),
+    });
+
+    const response = await app.request("/rpc", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "pm_getPaymasterData",
+        params: [
+          {
+            sender: "0x1111111111111111111111111111111111111111",
+            nonce: "0x1",
+            initCode: "0x",
+            callData: "0x",
+            maxFeePerGas: "0x100",
+            maxPriorityFeePerGas: "0x10",
+            signature: "0x",
+          },
+          ENTRY_POINT_V07,
+          "taikoMainnet",
+        ],
+      }),
+    });
+
+    const payload = await readJson<{ error: { data: unknown } }>(response);
+    expect(payload.error.data).toMatchObject({ reason: "exchange_rate_below_minimum" });
   });
 });
