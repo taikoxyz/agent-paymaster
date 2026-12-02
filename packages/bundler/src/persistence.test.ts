@@ -220,6 +220,7 @@ describe("BundlerPersistenceStore", () => {
         unpaidInclusions: [
           { key: "tx:0xabc", at: 1_000, gasCost: 10n ** 30n },
           { key: "op:0xdef", at: 2_000, gasCost: 7n },
+          { key: "tx:0x123", at: 3_000, gasCost: 9n, tripped: true },
         ],
       });
 
@@ -228,6 +229,7 @@ describe("BundlerPersistenceStore", () => {
         unpaidInclusions: [
           { key: "tx:0xabc", at: 1_000, gasCost: 10n ** 30n },
           { key: "op:0xdef", at: 2_000, gasCost: 7n },
+          { key: "tx:0x123", at: 3_000, gasCost: 9n, tripped: true },
         ],
       });
 

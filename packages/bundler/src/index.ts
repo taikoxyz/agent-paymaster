@@ -546,6 +546,11 @@ export class BundlerService {
     );
   }
 
+  /** Recent inclusions that still count toward the trip thresholds (not already spent on a trip). */
+  private untrippedUnpaidInclusions(now: number): UnpaidInclusion[] {
+    return this.recentUnpaidInclusions(now).filter((entry) => entry.tripped !== true);
+  }
+
   getHealth() {
     const now = Date.now();
     const mempoolDepth: BundlerMempoolDepth = {
@@ -608,7 +613,7 @@ export class BundlerService {
       unpaidInclusionsTotal: this.unpaidInclusionsTotal,
       unpaidGasCostWeiTotal: this.unpaidGasCostWeiTotal.toString(),
     };
-    const recentUnpaid = this.recentUnpaidInclusions(now);
+    const recentUnpaid = this.untrippedUnpaidInclusions(now);
 
     return {
       ...buildHealth("bundler"),
@@ -960,28 +965,28 @@ export class BundlerService {
     }
     this.unpaidGasCostWeiTotal += gasCost;
 
-    const totalGasCost = this.unpaidInclusions.reduce((sum, entry) => sum + entry.gasCost, 0n);
+    const windowInclusions = this.untrippedUnpaidInclusions(now);
+    const totalGasCost = windowInclusions.reduce((sum, entry) => sum + entry.gasCost, 0n);
     logEvent("error", "bundler.unpaid_inclusion", {
       ...context,
       gasCostWei: gasCost.toString(),
-      recentUnpaidOperations: this.unpaidInclusions.length,
+      recentUnpaidOperations: windowInclusions.length,
       recentUnpaidGasCostWei: totalGasCost.toString(),
       maxUnpaidOperations,
       maxUnpaidGasCostWei: maxUnpaidGasCostWei.toString(),
     });
 
-    if (
-      this.unpaidInclusions.length >= maxUnpaidOperations ||
-      totalGasCost >= maxUnpaidGasCostWei
-    ) {
+    if (windowInclusions.length >= maxUnpaidOperations || totalGasCost >= maxUnpaidGasCostWei) {
       this.circuitOpenUntil = now + cooldownMs;
       logEvent("error", "bundler.circuit_opened", {
-        unpaidOperations: this.unpaidInclusions.length,
+        unpaidOperations: windowInclusions.length,
         unpaidGasCostWei: totalGasCost.toString(),
         openUntil: new Date(this.circuitOpenUntil).toISOString(),
       });
-      // Start the next window fresh so a short cooldown cannot re-trip on already-counted entries.
-      this.unpaidInclusions = [];
+      // Start the next window fresh so a short cooldown cannot re-trip on already-counted entries. The
+      // entries stay (marked tripped) so the remaining ops of a reverted bundle still find their `tx:`
+      // key and fold into this event instead of counting it again in the new window.
+      this.unpaidInclusions = this.unpaidInclusions.map((entry) => ({ ...entry, tripped: true }));
       this.holdPendingUserOperations("circuit_open");
     }
 

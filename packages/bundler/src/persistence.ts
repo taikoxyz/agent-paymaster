@@ -14,6 +14,8 @@ export interface UnpaidInclusion {
   key: string;
   at: number;
   gasCost: bigint;
+  /** Already spent on opening the breaker: kept only so later ops of the same bundle group into it. */
+  tripped?: boolean;
 }
 
 export interface CircuitBreakerState {
@@ -434,6 +436,7 @@ export class BundlerPersistenceStore {
             key: entry.key,
             at: entry.at,
             gasCost: entry.gasCost.toString(),
+            ...(entry.tripped === true ? { tripped: true } : {}),
           })),
         ),
       );
@@ -451,6 +454,7 @@ export class BundlerPersistenceStore {
       key: string;
       at: number;
       gasCost: string;
+      tripped?: boolean;
     }>;
     return {
       openUntil: row.open_until,
@@ -458,6 +462,7 @@ export class BundlerPersistenceStore {
         key: entry.key,
         at: entry.at,
         gasCost: BigInt(entry.gasCost),
+        ...(entry.tripped === true ? { tripped: true } : {}),
       })),
     };
   }

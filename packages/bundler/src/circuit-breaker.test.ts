@@ -73,6 +73,79 @@ describe("circuit breaker accounting", () => {
     });
   });
 
+  it.each([
+    ["count", { maxUnpaidOperations: 1, maxUnpaidGasCostWei: 10n ** 18n }],
+    ["gas cost", { maxUnpaidOperations: 100, maxUnpaidGasCostWei: 1n }],
+  ])(
+    "counts a reverted bundle that trips the %s threshold once and leaves the next window empty",
+    async (_threshold, circuitBreaker) => {
+      const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const service = createSponsoringService({ circuitBreaker });
+      const client = new ScriptedClient();
+      const hashes = await queueOps(service, 3);
+      client.simulation = paidSimulation(hashes);
+      client.receipt = receipt("reverted", [], {
+        gasUsed: 300_000n,
+        effectiveGasPrice: 1_000_000_000n,
+      });
+
+      await submitterFor(service, client, { maxOperationsPerBundle: 3 }).tick();
+
+      const health = service.getHealth();
+      expect(health.circuitBreaker).toMatchObject({
+        open: true,
+        recentUnpaidOperations: 0,
+        recentUnpaidGasCostWei: "0",
+      });
+      expect(health.operationalMetrics).toMatchObject({
+        unpaidInclusionsTotal: 1,
+        unpaidGasCostWeiTotal: (300_000n * 1_000_000_000n).toString(),
+      });
+      expect(errorLogEvents(errors, "bundler.unpaid_inclusion")).toHaveLength(3);
+      expect(errorLogEvents(errors, "bundler.circuit_opened")).toHaveLength(1);
+    },
+  );
+
+  it("does not carry the rest of a tripping reverted bundle into the window after cooldown", async () => {
+    const service = createSponsoringService({
+      circuitBreaker: { maxUnpaidOperations: 2, maxUnpaidGasCostWei: 10n ** 18n, cooldownMs: 10 },
+    });
+    const landPostOpRevert = async (sender: HexString) => {
+      const client = new ScriptedClient();
+      const hash = (await service.sendUserOperation(
+        sponsoredOp({ sender }),
+        ENTRY_POINT,
+      )) as HexString;
+      client.simulation = [userOperationEventLog(hash, true, sender)];
+      client.receipt = receipt("success", [
+        postOpRevertLog(hash, sender),
+        userOperationEventLog(hash, false, sender),
+      ]);
+      await submitterFor(service, client).tick();
+    };
+
+    await landPostOpRevert("0x6666666666666666666666666666666666666666");
+    const client = new ScriptedClient();
+    const hashes = await queueOps(service, 3);
+    client.simulation = paidSimulation(hashes);
+    client.receipt = receipt("reverted", [], {
+      gasUsed: 300_000n,
+      effectiveGasPrice: 1_000_000_000n,
+    });
+    await submitterFor(service, client, { maxOperationsPerBundle: 3 }).tick();
+
+    expect(service.isCircuitOpen()).toBe(true);
+    expect(service.getHealth().circuitBreaker.recentUnpaidOperations).toBe(0);
+    expect(service.getHealth().operationalMetrics.unpaidInclusionsTotal).toBe(2);
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(service.isCircuitOpen()).toBe(false);
+    await landPostOpRevert("0x7777777777777777777777777777777777777777");
+
+    expect(service.isCircuitOpen()).toBe(false);
+    expect(service.getHealth().circuitBreaker.recentUnpaidOperations).toBe(1);
+  });
+
   it("still counts separate unpaid ops in one successful bundle individually", async () => {
     const service = createSponsoringService({ circuitBreaker: { maxUnpaidOperations: 2 } });
     const client = new ScriptedClient();
